@@ -90,7 +90,7 @@ async function start() {
   setState('listening');
   if (micStream && results[0].status === 'fulfilled') await startMic();
   ui.enableEarsTest(!!(micStream && S.earsReady));
-  if (new URLSearchParams(location.search).has('selftest')) await selfTest();
+  startIdleSelfTest();
 }
 
 function earsChoice() {
@@ -153,6 +153,8 @@ async function startMic() {
 
 function onEars(m) {
   if (m.type === 'speech_start') {
+    S.lastActivity = performance.now();
+    if (S.selftest?.background) stopSelfTest('user started talking');
     telemetry.log('vad', { event: 'start', inState: S.state });
     if (S.state === 'speaking' || S.state === 'thinking') {
       if (S.bargeIn) interrupt('you started talking');
@@ -196,6 +198,10 @@ function onEars(m) {
 // ---------- a turn ----------
 
 async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audioMs = null, source = 'voice', scripted = null } = {}) {
+  if (source !== 'selftest') {
+    S.lastActivity = performance.now();
+    if (S.selftest) await stopSelfTest(`${source} turn`); // the person comes first
+  }
   if (turn) interrupt('new turn');
   const id = ++S.turn;
   turn = {
@@ -503,22 +509,75 @@ async function earsTestStep(m) {
   resumeListening();
 }
 
-async function selfTest() {
-  if (S.state !== 'listening') return;
-  ears?.postMessage({ type: 'pause' });
-  ui.enableSelfTest(false);
-  ui.log('sys', 'Self-test running… (about a minute). Results go to the Diagnostics panel and the log.');
+// ---------- self-test: foreground (button) or background (when nobody is talking) ----------
+//
+// Like a device that runs its diagnostics when idle: after IDLE_MS with no one speaking, the
+// self-test runs silently with the microphone still listening. The moment someone speaks (or
+// types), it is cancelled and Nova answers. It runs once per build per device, then once a day;
+// add ?selftest to the URL to make it due on every visit.
+
+const IDLE_MS = 45000;
+const SELFTEST_KEY = 'edgevoice.selftest';
+S.lastActivity = performance.now();
+
+function selfTestDue() {
+  if (new URLSearchParams(location.search).has('selftest') && !S.selftestDoneThisVisit) return true;
   try {
-    const summary = await runSelfTest(hooks, (line) => ui.log('sys', line));
-    ui.log('sys', `Self-test done. Session ${telemetry.sid}.`);
-    ui.hud({ selftest: summary });
-  } catch (err) {
-    telemetry.log('error', { where: 'selftest', message: String(err?.message || err), stack: String(err?.stack || '').slice(0, 500) });
-    ui.log('err', `Self-test failed: ${err?.message || err}`);
+    const last = JSON.parse(localStorage.getItem(SELFTEST_KEY) || 'null');
+    return !last || last.build !== telemetry.build || Date.now() - last.at > 24 * 3600 * 1000;
+  } catch { return true; }
+}
+
+function startIdleSelfTest() {
+  if (S.idleTimer) return;
+  S.idleTimer = setInterval(() => {
+    const idle = performance.now() - S.lastActivity;
+    if (idle < IDLE_MS || S.selftest || turn || S.earsTest || S.state !== 'listening' || document.hidden) return;
+    if (!selfTestDue()) return;
+    selfTest({ background: true });
+  }, 5000);
+}
+
+/** Cancel a running self-test and wait until it has let go of the brain and the voice. */
+async function stopSelfTest(reason) {
+  const st = S.selftest;
+  if (!st) return;
+  st.abort.abort();
+  telemetry.log('selftest', { phase: 'interrupted', reason, background: st.background });
+  await st.done.catch(() => {});
+}
+
+function selfTest({ background = false } = {}) {
+  if (S.selftest || S.state !== 'listening') return;
+  const abort = new AbortController();
+  const say = background ? () => {} : (line) => ui.log('sys', line); // background: Diagnostics only
+  if (!background) {
+    ears?.postMessage({ type: 'pause' });
+    ui.log('sys', 'Self-test running… (about a minute). Results go to the Diagnostics panel and the log.');
   }
-  telemetry.flush();
-  ui.enableSelfTest(true);
-  resumeListening();
+  ui.enableSelfTest(false);
+  telemetry.log('selftest', { phase: 'start', background, idleMs: Math.round(performance.now() - S.lastActivity) });
+  const done = (async () => {
+    try {
+      const summary = await runSelfTest(hooks, say, abort.signal);
+      ui.hud({ selftest: summary });
+      S.selftestDoneThisVisit = true;
+      try { localStorage.setItem(SELFTEST_KEY, JSON.stringify({ build: telemetry.build, at: Date.now() })); } catch {}
+      if (!background) ui.log('sys', `Self-test done. Session ${telemetry.sid}.`);
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        telemetry.log('error', { where: 'selftest', message: String(err?.message || err), stack: String(err?.stack || '').slice(0, 500) });
+        if (!background) ui.log('err', `Self-test failed: ${err?.message || err}`);
+      }
+    } finally {
+      telemetry.flush();
+      ui.enableSelfTest(true);
+      S.selftest = null;
+      if (!background) resumeListening();
+    }
+  })();
+  S.selftest = { abort, done, background };
+  return done;
 }
 
 // ---------- wiring ----------

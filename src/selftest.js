@@ -34,7 +34,10 @@ function resample(pcm, from, to) {
   return out;
 }
 
-export async function runSelfTest(hooks, say) {
+const stop = (signal) => { if (signal?.aborted) throw Object.assign(new Error('self-test stopped'), { name: 'AbortError' }); };
+
+/** signal: aborts between steps and mid-generation, so a person who starts talking is answered at once. */
+export async function runSelfTest(hooks, say, signal) {
   const t0 = performance.now();
   const summary = { tts: [], stt: [], llm: [] };
   telemetry.log('selftest', { phase: 'start' });
@@ -42,12 +45,14 @@ export async function runSelfTest(hooks, say) {
   // 1 + 2: voice, then hear it back.
   if (!hooks.nativeVoice) {
     for (const text of SENTENCES) {
+      stop(signal);
       const m = await hooks.synth(text);
       if (m.type === 'error') { telemetry.log('selftest_tts', { ok: false, error: m.message }); continue; }
       const s = m.stats;
       summary.tts.push(s.rtf);
       telemetry.log('selftest_tts', { ok: true, chars: s.chars, phonemes: s.phonemes, g2pMs: s.phonemizeMs, inferMs: s.inferMs, audioMs: s.audioMs, rtf: s.rtf, unknown: s.unknown, text });
       if (hooks.hasEars) {
+        stop(signal);
         const r = await hooks.transcribe(resample(m.pcm, m.sampleRate, 16000));
         const e = r.error ? null : wer(text, r.text);
         summary.stt.push(e);
@@ -61,7 +66,9 @@ export async function runSelfTest(hooks, say) {
   // 3: brain test bench: identity, tool choice and chat, scored against expectations.
   const brain = hooks.brain;
   brain.reset();
-  const bench = await runBench(brain, (rec) => telemetry.log('bench_case', rec));
+  stop(signal);
+  const bench = await runBench(brain, (rec) => telemetry.log('bench_case', rec), signal);
+  stop(signal);
   telemetry.log('bench_summary', bench);
   summary.llm.push({ firstTokenMs: bench.avgFirstTokenMs });
   say(`Brain test: ${bench.passed}/${bench.total} passed (who-am-I ${bench.identity}, tools ${bench.tools}, memory ${bench.memory}, chat ${bench.chat}).`);

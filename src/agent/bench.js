@@ -57,12 +57,15 @@ function check(c, out) {
 }
 
 /** Run every case. log(event) receives one record per case; returns the summary. */
-export async function runBench(brain, log) {
+export async function runBench(brain, log, signal) {
   const results = [];
   const saved = brain.history;
+  try {
   for (const c of CASES) {
+    if (signal?.aborted) throw Object.assign(new Error('bench stopped'), { name: 'AbortError' });
     brain.history = [];
-    const out = await think(brain, c.q, { record: false, notes: c.notes || [] });
+    const out = await think(brain, c.q, { record: false, notes: c.notes || [], signal });
+    if (out.aborted) throw Object.assign(new Error('bench stopped'), { name: 'AbortError' });
     const fails = check(c, out);
     const rec = {
       q: c.q, pass: fails.length === 0, fails,
@@ -73,7 +76,9 @@ export async function runBench(brain, log) {
     results.push(rec);
     log?.(rec);
   }
-  brain.history = saved;
+  } finally {
+    brain.history = saved; // the user's conversation is always restored, even when interrupted
+  }
   const passed = results.filter((r) => r.pass).length;
   const group = (pred) => { const g = results.filter((r, i) => pred(CASES[i])); return `${g.filter((r) => r.pass).length}/${g.length}`; };
   return {

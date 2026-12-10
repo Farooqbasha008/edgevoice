@@ -92,6 +92,11 @@ Diagnostics wipes it. Personal facts are never sent in telemetry (only with `?de
 
 ## Telemetry and self-test
 
+The self-test runs by itself in the background after 45 s with nobody talking (once per build per
+device, then daily; `?selftest` makes it due every visit). It is silent, keeps the mic listening, and
+is cancelled the instant someone speaks or types, so the person is always answered first.
+
+
 Every stage logs structured events (load times, per-turn timeline, per-clause voice timing, VAD cost,
 audio gaps, main-thread stalls, errors). They show in the **Diagnostics** panel and are posted to
 `/api/log`, a tiny Vercel function that writes each event as one `EV {...}` line in the runtime logs.
