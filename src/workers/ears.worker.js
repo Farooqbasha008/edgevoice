@@ -29,6 +29,7 @@ const speech = new Float32Array(maxSamples + VAD.sampleRate);
 let speechLen = 0;
 let recording = false;
 let silenceFrames = 0;
+let voicedFrames = 0; // frames the VAD scored as speech in the current recording
 let paused = false;
 const preRollFrames = Math.ceil(VAD.preRollMs / FRAME_MS);
 const preRoll = []; // ring of recent frames
@@ -64,13 +65,18 @@ async function load() {
   send({ type: 'vad_ok', silenceProb: p0 });
   resetVadState();
   const t1 = performance.now();
-  stt = await pipeline('automatic-speech-recognition', earsModel.id, {
-    dtype: earsModel.dtype, device: 'wasm', progress_callback: progress('stt'),
-  });
+  stt = await loadPipe(earsModel, progress('stt'));
   const sttLoadMs = performance.now() - t1;
   const t2 = performance.now();
-  await stt(new Float32Array(VAD.sampleRate), { max_new_tokens: 4 });
+  await stt(new Float32Array(VAD.sampleRate), { max_new_tokens: 4 }); // 16000 samples: a multiple of 80
   send({ type: 'ready', ms: performance.now() - t0, detail: { model: earsModel.key, vadLoadMs: vadMs, sttLoadMs, sttWarmupMs: performance.now() - t2, threads: THREADS.stt } });
+}
+
+function loadPipe(model, onProgress) {
+  return pipeline('automatic-speech-recognition', model.id, {
+    dtype: model.dtype, device: 'wasm', progress_callback: onProgress,
+    ...(model.revision ? { revision: model.revision } : {}),
+  });
 }
 
 function resetVadState() {
@@ -97,6 +103,7 @@ async function onFrame(frame) {
     if (p >= VAD.enterProb) {
       recording = true;
       silenceFrames = 0;
+      voicedFrames = 1;
       speechLen = 0;
       for (const f of preRoll) append(f);
       preRoll.length = 0;
@@ -106,6 +113,7 @@ async function onFrame(frame) {
   }
 
   append(frame);
+  if (p >= VAD.enterProb) voicedFrames++;
   silenceFrames = p < VAD.exitProb ? silenceFrames + 1 : 0;
   const silentMs = silenceFrames * FRAME_MS;
   if (silentMs >= VAD.endSilenceMs || speechLen >= maxSamples) await endTurn(silentMs);
@@ -127,13 +135,29 @@ async function endTurn(silentMs) {
   const voicedMs = (len / VAD.sampleRate) * 1000 - VAD.preRollMs;
   silenceFrames = 0;
   resetVadState();
-  if (voicedMs < VAD.minSpeechMs) { send({ type: 'speech_discarded', voicedMs }); return; }
+  if (voicedMs < VAD.minSpeechMs) { send({ type: 'speech_discarded', voicedMs, reason: 'short' }); return; }
+  // Noise gate: speech recognisers invent sentences from background noise ("How do we get
+  // there?" from a -51 dB clip in the logs), so a clip must be loud enough and mostly speech.
+  const speechMs = voicedFrames * FRAME_MS;
+  const rmsDb = levelDb(speech, len);
+  if (speechMs < VAD.minVoicedMs || rmsDb < VAD.minRmsDb) {
+    send({ type: 'speech_discarded', voicedMs, speechMs, rmsDb, reason: rmsDb < VAD.minRmsDb ? 'too quiet' : 'little speech' });
+    return;
+  }
 
   const audio = speech.slice(0, len);
   lastAudio = audio.slice();
   send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs, backlog });
   const { text, ms, level } = await transcribe(audio);
   send({ type: 'transcript', text, sttMs: wallNow() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd, level });
+}
+
+function levelDb(buf, n) {
+  let mean = 0, sq = 0;
+  for (let i = 0; i < n; i++) mean += buf[i];
+  mean /= n || 1;
+  for (let i = 0; i < n; i++) { const v = buf[i] - mean; sq += v * v; }
+  return Math.round(20 * Math.log10(Math.max(Math.sqrt(sq / (n || 1)), 1e-6)) * 10) / 10;
 }
 
 /**
@@ -161,9 +185,15 @@ function condition(audio) {
   return { rmsDb: db(rms), peakDb: db(peak), clipPct: Math.round((clipped / (audio.length || 1)) * 1e4) / 100, gain: Math.round(gain * 100) / 100 };
 }
 
-async function transcribe(audio, pipe = stt) {
+async function transcribe(audio, pipe = stt, model = earsModel) {
   const t = performance.now();
   const level = condition(audio);
+  // Moonshine v2's frontend works on 5 ms frames (80 samples) and fails on a partial frame.
+  if (model.kind === 'moonshine2' && audio.length % 80) {
+    const padded = new Float32Array(audio.length + (80 - (audio.length % 80)));
+    padded.set(audio);
+    audio = padded;
+  }
   // Cap generation to stop runaway output (~3 words/s of speech, ~1.5 tokens per word).
   const maxTokens = Math.ceil((audio.length / VAD.sampleRate) * 7) + 8;
   const out = await pipe(audio, { max_new_tokens: maxTokens });
@@ -182,10 +212,10 @@ async function compare(keys) {
     let loadMs = 0;
     if (!extra.has(key)) {
       const t0 = performance.now();
-      extra.set(key, await pipeline('automatic-speech-recognition', model.id, { dtype: model.dtype, device: 'wasm', progress_callback: progress(`cmp-${key}`) }));
+      extra.set(key, await loadPipe(model, progress(`cmp-${key}`)));
       loadMs = performance.now() - t0;
     }
-    const { text, ms } = await transcribe(lastAudio.slice(), extra.get(key));
+    const { text, ms } = await transcribe(lastAudio.slice(), extra.get(key), model);
     out.push({ key, text, ms, loadMs });
   }
   return out;

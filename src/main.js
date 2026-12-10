@@ -162,7 +162,7 @@ function onEars(m) {
     }
     setState('hearing');
   } else if (m.type === 'speech_discarded') {
-    telemetry.log('vad', { event: 'discarded', voicedMs: m.voicedMs });
+    telemetry.log('vad', { event: 'discarded', voicedMs: m.voicedMs, speechMs: m.speechMs, rmsDb: m.rmsDb, reason: m.reason });
     if (S.state === 'hearing') setState('listening');
   } else if (m.type === 'speech_end') {
     telemetry.log('vad', { event: 'end', audioMs: m.audioMs, silenceWaitMs: m.silenceWaitMs, backlog: m.backlog });

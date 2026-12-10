@@ -25,8 +25,8 @@ export const ui = {
     };
     const sel = $('ears');
     for (const m of ears) sel.add(new Option(m.label, m.key));
-    try { const saved = localStorage.getItem('edgevoice.ears'); if (saved && ears.some((m) => m.key === saved)) sel.value = saved; } catch {}
-    sel.onchange = () => { try { localStorage.setItem('edgevoice.ears', sel.value); } catch {} };
+    try { const saved = localStorage.getItem('edgevoice.ears.v2'); if (saved && ears.some((m) => m.key === saved)) sel.value = saved; } catch {}
+    sel.onchange = () => { try { localStorage.setItem('edgevoice.ears.v2', sel.value); } catch {} };
     $('earstest').onclick = onEarsTest;
     $('forget').onclick = () => { if (confirm('Delete everything Nova remembers about you on this device?')) onForget(); };
     $('start').onclick = onStart;

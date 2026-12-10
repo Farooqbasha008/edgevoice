@@ -24,13 +24,18 @@ export const RUNTIME = {
 
 export const MODELS = {
   vad: { id: 'onnx-community/silero-vad', approxMB: 2 },
-  // Speech-to-text choices. Whisper base is the only small model with a published Indian-accent
-  // score (Svarah benchmark: 13.6% word error); Moonshine is faster but trained on less accent data.
+  // Speech-to-text choices (first = default).
+  // Moonshine v2 Small: 7.8% average word error on the Open ASR benchmarks (Whisper base: ~10%),
+  // and its cost grows with the length of what you said instead of Whisper's fixed 30 s window,
+  // so short commands transcribe in a fraction of a second. ONNX export by Workmind, validated
+  // token-for-token against the reference and pinned to an exact revision (transformers.js
+  // 4.3.2 reads the file list from 'main' but loads the weights from the pinned revision).
   ears: [
-    { key: 'whisper-base', label: 'Whisper base.en (77 MB, best for Indian accents)', id: 'onnx-community/whisper-base.en', dtype: 'q8', approxMB: 77, kind: 'whisper' },
-    { key: 'moonshine-base', label: 'Moonshine base (63 MB)', id: 'onnx-community/moonshine-base-ONNX', dtype: 'q8', approxMB: 63, kind: 'moonshine' },
-    { key: 'moonshine-tiny', label: 'Moonshine tiny (28 MB, fastest)', id: 'onnx-community/moonshine-tiny-ONNX', dtype: 'q8', approxMB: 28, kind: 'moonshine' },
+    { key: 'moonshine-v2-small', label: 'Moonshine v2 Small (166 MB, fast and accurate)', id: 'Workmind/moonshine-streaming-small-ONNX', revision: 'bfd8beba2893ce694f67ce7c7424843ba3ae91eb', dtype: 'q8', approxMB: 166, kind: 'moonshine2' },
+    { key: 'whisper-base', label: 'Whisper base.en (77 MB, slower)', id: 'onnx-community/whisper-base.en', dtype: 'q8', approxMB: 77, kind: 'whisper' },
+    { key: 'moonshine-base', label: 'Moonshine v1 base (63 MB)', id: 'onnx-community/moonshine-base-ONNX', dtype: 'q8', approxMB: 63, kind: 'moonshine' },
   ],
+
   // tiny-voca-english: 4.5M params, source-filter synthesizer (no neural vocoder), ~300x real time.
   // Voice 0 = a000, the "assistant" female voice (best UTMOS 4.55). 1 = am6, assistant male.
   tts: { repo: 'oddadmix/tiny-voca-english', model: 'onnx/model.onnx', voice: 0, speed: 1.0, approxMB: 27 },
@@ -46,7 +51,9 @@ export const VAD = {
   exitProb: 0.25,     // counts as silence below this
   endSilenceMs: 550,  // silence that ends a turn
   preRollMs: 240,     // audio kept from before speech started
-  minSpeechMs: 250,   // shorter bursts are ignored (coughs, clicks)
+  minSpeechMs: 250,
+  minVoicedMs: 200,   // frames the VAD actually called speech; fewer = a click or a cough
+  minRmsDb: -48,      // quieter than this is background noise, not someone talking to Nova   // shorter bursts are ignored (coughs, clicks)
   maxSpeechS: 20,     // force a turn end after this long
 };
 
