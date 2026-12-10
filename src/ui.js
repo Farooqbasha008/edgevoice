@@ -24,7 +24,7 @@ export const ui = {
       setTimeout(() => { $('copyreport').textContent = 'Copy report'; }, 1500);
     };
     const sel = $('brain');
-    for (const b of brains) sel.add(new Option(`${b.label} · ${b.approxMB} MB`, b.key));
+    for (const b of brains) sel.add(new Option(b.label, b.key));
     $('start').onclick = onStart;
     $('stop').onclick = onStop;
     $('reset').onclick = onReset;
@@ -82,6 +82,8 @@ export const ui = {
   scroll() { const box = $('log'); box.scrollTop = box.scrollHeight; },
 
   progressPlan(p) { plan = p; $('progress').hidden = false; this._renderProgress(); },
+  currentPlan() { return { ...plan }; },
+  progressReset(group) { for (const k of Object.keys(progressFiles)) if (progressFiles[k].group === group) delete progressFiles[k]; this._renderProgress(); },
 
   progress(key, group, loaded, total) {
     progressFiles[key] = { group, loaded, total };

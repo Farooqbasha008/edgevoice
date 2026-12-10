@@ -58,15 +58,3 @@ export class ClauseSplitter {
     }
   }
 }
-
-// Answers that need no model at all (and that a 135M model would get wrong).
-export function fastPath(userText) {
-  const t = userText.toLowerCase();
-  if (/\bwhat('s| is)? (the )?time\b|\btime is it\b/.test(t)) {
-    return `It's ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}.`;
-  }
-  if (/\bwhat('s| is)? (the |today'?s )?date\b|\bwhat day is (it|today)\b/.test(t)) {
-    return `Today is ${new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}.`;
-  }
-  return null;
-}

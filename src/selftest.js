@@ -80,8 +80,16 @@ export async function runSelfTest(hooks, say) {
   const firstAudio = t.firstAudioAt ? t.firstAudioAt - t.tEnd : null;
   say(`Full turn: first sound after ${firstAudio ? Math.round(firstAudio) : '–'} ms, ${t.gaps} gaps`);
 
+  // 5: instant layer (no model) on a typed greeting.
+  const ti = await hooks.turn('Hello!');
+  brain.reset();
+  const instantAudio = ti.firstAudioAt ? ti.firstAudioAt - ti.tEnd : null;
+  say(`Instant reply: first sound after ${instantAudio ? Math.round(instantAudio) : '–'} ms`);
+
   const result = {
     ms: performance.now() - t0,
+    brain: brain.model?.key,
+    instantFirstAudioMs: instantAudio,
     ttsXRealtime: summary.tts.length ? summary.tts.length / summary.tts.reduce((a, b) => a + b, 0) : null,
     sttWer: summary.stt.length ? summary.stt.reduce((a, b) => a + (b ?? 1), 0) / summary.stt.length : null,
     llmFirstTokenMs: avg('firstTokenMs'),

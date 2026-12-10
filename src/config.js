@@ -25,12 +25,12 @@ export const MODELS = {
   // tiny-voca-english: 4.5M params, source-filter synthesizer (no neural vocoder), ~300x real time.
   // Voice 0 = a000, the "assistant" female voice (best UTMOS 4.55). 1 = am6, assistant male.
   tts: { repo: 'oddadmix/tiny-voca-english', model: 'onnx/model.onnx', voice: 0, speed: 1.0, approxMB: 27 },
-  // Smallest first. The first entry is the default brain.
+  // Progressive brain: start with the small model so the app is usable fast, then upgrade in the
+  // background when this device is fast enough (decided from measured decode speed).
+  // QAD = quantization-aware distilled: 4-bit weights trained to lose less quality.
   brains: [
-    { key: 'smol135', label: 'SmolLM2 135M (fastest)', repo: 'bartowski/SmolLM2-135M-Instruct-GGUF', file: 'SmolLM2-135M-Instruct-Q4_0.gguf', approxMB: 92 },
-    // QAD = quantization-aware distilled: same 4-bit size, trained to lose less quality.
-    { key: 'lfm350', label: 'LFM2.5 350M (smarter)', repo: 'LiquidAI/LFM2.5-350M-GGUF', file: 'LFM2.5-350M-QAD-Q4_0.gguf', approxMB: 219 },
-    { key: 'smol360', label: 'SmolLM2 360M (smarter)', repo: 'bartowski/SmolLM2-360M-Instruct-GGUF', file: 'SmolLM2-360M-Instruct-Q4_0.gguf', approxMB: 230 },
+    { key: 'lfm230', label: 'LFM2.5 230M', repo: 'LiquidAI/LFM2.5-230M-GGUF', file: 'LFM2.5-230M-QAD-Q4_0.gguf', approxMB: 149 },
+    { key: 'lfm350', label: 'LFM2.5 350M', repo: 'LiquidAI/LFM2.5-350M-GGUF', file: 'LFM2.5-350M-QAD-Q4_0.gguf', approxMB: 219 },
   ],
 };
 
@@ -46,13 +46,24 @@ export const VAD = {
   maxSpeechS: 20,     // force a turn end after this long
 };
 
+// Brain modes shown in the picker. 'auto' = start small, upgrade when the device allows.
+export const BRAIN_MODES = [
+  { key: 'auto', label: 'Auto: start small, upgrade if fast enough (149 MB, then +219 MB)', start: 'lfm230', upgrade: 'lfm350' },
+  { key: 'lfm230', label: 'Small only: LFM2.5 230M (149 MB)', start: 'lfm230' },
+  { key: 'lfm350', label: 'Better only: LFM2.5 350M (219 MB)', start: 'lfm350' },
+];
+
+// Upgrade rule (first principles): the bigger model reads ~1.5x the bytes per token, so it decodes
+// ~1.5x slower. Speech consumes ~3-4 tokens/s; keep 2x headroom for the voice and ears.
+export const UPGRADE = { minSmallTokPerSec: 12, minMemGB: 4, idleMs: 4000 };
+
 export const BRAIN = {
   ctx: 2048,
   maxReplyTokens: 60,
   maxSentences: 2,        // hard stop: a spoken reply is at most two sentences
-  temperature: 0.5,
+  temperature: 0.3,      // Liquid recommends low temperature for LFM2.5
   // Anti-looping. Tiny models fall into repeating the same clause; penalise recent tokens.
-  sampling: { top_k: 40, top_p: 0.9, min_p: 0.05, penalty_repeat: 1.15, penalty_last_n: 128, penalty_freq: 0.2, penalty_present: 0.1 },
+  sampling: { top_k: 40, top_p: 0.9, min_p: 0.05, penalty_repeat: 1.1, penalty_last_n: 128, penalty_freq: 0.2, penalty_present: 0.1 },
   keepTurns: 6, // user+assistant pairs kept in context
   persona:
     'You are Nova, a friendly voice assistant that runs entirely on this computer. ' +

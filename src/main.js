@@ -3,8 +3,9 @@
 // Every stage reports to telemetry, so a slow or broken turn can be traced to its cause.
 import { Brain } from './brain.js';
 import { Player } from './audio/player.js';
-import { ClauseSplitter, fastPath } from './text.js';
-import { BRAIN, MODELS, THREADS, VAD, VOICE } from './config.js';
+import { ClauseSplitter } from './text.js';
+import { instantReply } from './instant.js';
+import { BRAIN, BRAIN_MODES, MODELS, THREADS, UPGRADE, VAD, VOICE } from './config.js';
 import { ui } from './ui.js';
 import { DEBUG, probeDevice, startWatchers, telemetry } from './telemetry.js';
 import { runSelfTest } from './selftest.js';
@@ -31,7 +32,7 @@ async function start() {
   const device = probeDevice();
   telemetry.log('session', {
     device, threads: THREADS, url: location.pathname + location.search,
-    models: { stt: MODELS.stt.id, tts: MODELS.tts.repo, brain: ui.selectedBrain() },
+    models: { stt: MODELS.stt.id, tts: MODELS.tts.repo, brainMode: ui.selectedBrain() },
     vad: VAD, brainCfg: { ctx: BRAIN.ctx, maxReplyTokens: BRAIN.maxReplyTokens, keepTurns: BRAIN.keepTurns },
   });
   ui.log('sys', `Cores: ${device.cores || '?'} · threads → brain ${THREADS.brain}, ears ${THREADS.ears}, voice ${THREADS.voice} · isolated: ${device.isolated}`);
@@ -56,7 +57,8 @@ async function start() {
     ui.log('err', `Microphone blocked (${err.name}). You can still type below.`);
   }
 
-  const brainKey = ui.selectedBrain();
+  S.brainMode = BRAIN_MODES.find((m) => m.key === ui.selectedBrain()) || BRAIN_MODES[0];
+  const brainKey = S.brainMode.start;
   const brainInfo = MODELS.brains.find((m) => m.key === brainKey) || MODELS.brains[0];
   ui.progressPlan({ ears: MODELS.vad.approxMB + MODELS.stt.approxMB, brain: brainInfo.approxMB, voice: MODELS.tts.approxMB });
 
@@ -80,7 +82,62 @@ async function start() {
   ui.enableSelfTest(true);
   setState('listening');
   if (micStream && results[0].status === 'fulfilled') await startMic();
-  if (new URLSearchParams(location.search).has('selftest')) selfTest();
+  if (new URLSearchParams(location.search).has('selftest')) await selfTest();
+  planUpgrade(results[2].value);
+}
+
+// ---------- progressive brain ----------
+
+/**
+ * Decide from measured numbers whether this device can afford the bigger brain:
+ * decode speed of the small model, device memory, and the network's data-saver hint.
+ */
+function planUpgrade(info) {
+  const target = S.brainMode.upgrade;
+  if (!target) return;
+  const conn = navigator.connection || {};
+  const memGB = navigator.deviceMemory;
+  const reasons = [];
+  if (!(info?.benchTokPerSec >= UPGRADE.minSmallTokPerSec)) reasons.push(`small brain ${info?.benchTokPerSec?.toFixed?.(1)} tok/s < ${UPGRADE.minSmallTokPerSec}`);
+  if (memGB && memGB < UPGRADE.minMemGB) reasons.push(`memory ${memGB} GB < ${UPGRADE.minMemGB}`);
+  if (conn.saveData) reasons.push('data saver on');
+  if (/(^|-)2g|3g/.test(conn.effectiveType || '')) reasons.push(`slow network ${conn.effectiveType}`);
+  telemetry.log('upgrade', { phase: reasons.length ? 'skipped' : 'planned', target, reasons, benchTokPerSec: info?.benchTokPerSec, memGB });
+  if (reasons.length) { ui.log('sys', `Staying on the small brain (${reasons.join(', ')}).`); return; }
+
+  const begin = () => {
+    // Start downloading only when the user is not mid-turn; the current brain keeps serving.
+    if (turn || S.state !== 'listening' || performance.now() - S.stateSince < UPGRADE.idleMs) { setTimeout(begin, 1000); return; }
+    const t0 = performance.now();
+    const target_ = MODELS.brains.find((m) => m.key === target);
+    ui.log('sys', `Downloading a better brain in the background (${target_.approxMB} MB). Keep talking.`);
+    ui.progressPlan({ ...ui.currentPlan(), brain: target_.approxMB });
+    ui.progressReset('brain');
+    telemetry.log('upgrade', { phase: 'download', target });
+    brain.prepareUpgrade(target, (loaded, total) => ui.progress('brain-up', 'brain', loaded, total))
+      .then((e) => {
+        ui.progressDone('brain');
+        telemetry.log('upgrade', { phase: 'loaded', target, ms: performance.now() - t0, loadMs: e.loadMs });
+        S.upgradeReady = true;
+        trySwap();
+      })
+      .catch((err) => {
+        telemetry.log('upgrade', { phase: 'failed', target, error: String(err?.message || err).slice(0, 300) });
+        ui.log('err', `Brain upgrade failed, staying on the small one: ${err?.message || err}`);
+      });
+  };
+  setTimeout(begin, UPGRADE.idleMs);
+}
+
+/** Swap brains only between turns, never while thinking or speaking. */
+async function trySwap() {
+  if (!S.upgradeReady || turn || S.state !== 'listening') return;
+  S.upgradeReady = false;
+  const info = await brain.swapIfReady();
+  if (!info) return;
+  telemetry.log('upgrade', { phase: 'swapped', ...info });
+  ui.hud({ model: info.label, brainThreads: info.threads });
+  ui.log('sys', `Upgraded to ${info.label}.`);
 }
 
 function loadEars() {
@@ -120,6 +177,7 @@ async function loadBrain(key) {
   const info = await brain.load(key, (loaded, total) => ui.progress('brain', 'brain', loaded, total));
   ui.progressDone('brain');
   ui.hud({ brainLoadMs: info.ms, brainThreads: info.threads, model: info.model });
+  telemetry.log('brain_bench', { key: info.key, tokPerSec: info.benchTokPerSec, promptTokPerSec: info.benchPromptTokPerSec, primeMs: info.primeMs });
   return info;
 }
 
@@ -186,14 +244,16 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
     voice.postMessage({ type: 'speak', text: clause, id: t.sent, turn: id });
   };
 
-  const instant = fastPath(userText);
+  const instant = instantReply(userText, { lastReply: brain.lastReply() });
   if (instant) {
-    bubble.textContent = instant;
+    bubble.textContent = instant.reply;
     t.firstTokenMs = 0;
-    t.fastPath = true;
-    say(instant);
+    t.instant = instant.intent;
+    brain.remember(userText, instant.reply);
+    say(instant.reply);
     t.llmDone = true;
-    t.replyChars = instant.length;
+    t.replyChars = instant.reply.length;
+    t.replyText = instant.reply;
     reportTurn();
     return id;
   }
@@ -265,7 +325,7 @@ function maybeFinishTurn(native = false) {
 /** One line per turn with the full timeline, all relative to the moment the user stopped. */
 function finishTurnLog(t, outcome) {
   telemetry.log('turn', {
-    id: t.id, outcome, source: t.source, fastPath: !!t.fastPath,
+    id: t.id, outcome, source: t.source, instant: t.instant || null, brain: brain?.model?.key,
     speechMs: t.speechMs, sttMs: t.sttMs,
     firstTokenMs: t.firstTokenMs, firstClauseMs: t.firstClauseAt, firstAudioMs: t.firstAudioAt ? t.firstAudioAt - t.tEnd : null,
     endMs: performance.now() - t.tEnd,
@@ -281,6 +341,7 @@ function resumeListening() {
     if (turn) return;
     ears?.postMessage({ type: 'resume' });
     if (S.state !== 'off') setState('listening');
+    trySwap();
   }, S.bargeIn ? 0 : VOICE.echoTailMs);
 }
 
@@ -369,7 +430,7 @@ async function selfTest() {
 
 startWatchers();
 ui.init({
-  brains: MODELS.brains,
+  brains: BRAIN_MODES,
   sid: telemetry.sid,
   debug: DEBUG,
   onStart: start,

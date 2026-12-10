@@ -3,33 +3,97 @@
 import { Wllama } from '@wllama/wllama';
 import { BRAIN, MODELS, RUNTIME, THREADS } from './config.js';
 
+// One loaded model: a wllama instance plus its metadata. Kept separate from the Brain so a
+// better model can be loaded in the background and swapped in between turns.
+async function loadEngine(model, onProgress) {
+  const llm = new Wllama({ default: RUNTIME.wllamaWasm }, { suppressNativeLog: true, allowOffline: true });
+  const t0 = performance.now();
+  // Direct file URL: no Hugging Face API lookup, so a cached model also loads offline.
+  await llm.loadModelFromUrl(`https://huggingface.co/${model.repo}/resolve/main/${model.file}`, {
+    n_threads: THREADS.brain,
+    n_ctx: BRAIN.ctx,
+    n_batch: 256,
+    n_gpu_layers: 0,
+    useCache: true,
+    progressCallback: ({ loaded, total }) => onProgress?.(loaded, total),
+  });
+  const loadMs = performance.now() - t0;
+  return { llm, model, loadMs, threads: llm.isMultithread() ? llm.getNumThreads() : 1 };
+}
+
 export class Brain {
   constructor() {
-    this.llm = new Wllama({ default: RUNTIME.wllamaWasm }, { suppressNativeLog: true, allowOffline: true });
+    this.llm = null;
     this.history = [];
     this.model = null;
     this.lastStats = null;
+    this.upgrading = null;
   }
 
+  /** Load the first model, prime the persona, and measure decode speed (used to decide upgrades). */
   async load(modelKey, onProgress) {
-    this.model = MODELS.brains.find((m) => m.key === modelKey) || MODELS.brains[0];
+    const model = MODELS.brains.find((m) => m.key === modelKey) || MODELS.brains[0];
+    const e = await loadEngine(model, onProgress);
+    this._use(e);
+    const bench = await this._prime();
+    return { ms: e.loadMs, threads: this.threads, model: model.label, key: model.key, sizeMB: model.approxMB, ...bench };
+  }
+
+  _use(e) {
+    this.llm = e.llm;
+    this.model = e.model;
+    this.threads = e.threads;
+  }
+
+  /**
+   * Prime the persona into the KV cache (so turn one only reads the user's words) and run a
+   * short timed generation: decode speed on this device decides whether a bigger brain fits.
+   */
+  async _prime() {
     const t0 = performance.now();
-    // Direct file URL: no Hugging Face API lookup, so a cached model also loads offline.
-    await this.llm.loadModelFromUrl(
-      `https://huggingface.co/${this.model.repo}/resolve/main/${this.model.file}`,
-      {
-        n_threads: THREADS.brain,
-        n_ctx: BRAIN.ctx,
-        n_batch: 256,
-        n_gpu_layers: 0,
-        useCache: true,
-        progressCallback: ({ loaded, total }) => onProgress?.(loaded, total),
-      },
-    );
-    this.threads = this.llm.isMultithread() ? this.llm.getNumThreads() : 1;
-    // Prime the persona into the KV cache now, so turn one only has to read the user's words.
-    await this._run([{ role: 'system', content: this._system() }, { role: 'user', content: 'Hi' }], { max_tokens: 1 });
-    return { ms: performance.now() - t0, threads: this.threads, model: this.model.label };
+    let timings = null;
+    await this.llm.createChatCompletion({
+      messages: [{ role: 'system', content: this._system() }, { role: 'user', content: 'Say hello in one short sentence.' }],
+      temperature: 0, max_tokens: 16, cache_prompt: true, stream: true,
+      onData: (c) => { if (c.timings) timings = c.timings; },
+    });
+    return {
+      primeMs: performance.now() - t0,
+      benchTokPerSec: timings?.predicted_per_second ?? null,
+      benchPromptTokPerSec: timings?.prompt_per_second ?? null,
+    };
+  }
+
+  /**
+   * Download and initialise another model in the background (the current one keeps serving),
+   * then swap it in. Call swapIfReady() between turns only.
+   */
+  prepareUpgrade(modelKey, onProgress) {
+    if (this.upgrading) return this.upgrading;
+    const model = MODELS.brains.find((m) => m.key === modelKey);
+    this.upgrading = loadEngine(model, onProgress).then((e) => { this.pending = e; return e; });
+    return this.upgrading;
+  }
+
+  /** Swap to the prepared model, if any. Returns info about the swap, or null. */
+  async swapIfReady() {
+    if (!this.pending) return null;
+    const old = this.llm;
+    const from = this.model.key;
+    this._use(this.pending);
+    this.pending = null;
+    const bench = await this._prime();
+    old.exit().catch(() => {});
+    return { from, to: this.model.key, label: this.model.label, threads: this.threads, ...bench };
+  }
+
+  /** Record a turn answered without the model (instant layer), so the context stays coherent. */
+  remember(userText, reply) {
+    this.history.push({ role: 'user', content: userText }, { role: 'assistant', content: reply });
+  }
+
+  lastReply() {
+    return [...this.history].reverse().find((m) => m.role === 'assistant')?.content || '';
   }
 
   _system() {
