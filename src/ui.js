@@ -1,0 +1,98 @@
+// Thin DOM layer. No framework: every kilobyte of JavaScript costs parse time on a 2-core laptop.
+const $ = (id) => document.getElementById(id);
+
+const LABELS = {
+  off: 'Tap start', loading: 'Loading models…', listening: 'Listening', hearing: 'Hearing you…',
+  thinking: 'Thinking…', speaking: 'Speaking',
+};
+
+const fmtMs = (v) => (v == null ? '–' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${Math.round(v)} ms`);
+const fmtNum = (v, d = 1) => (v == null || !isFinite(v) ? '–' : v.toFixed(d));
+
+const progressFiles = {}; // key → {group, loaded, total}
+let plan = {};
+
+export const ui = {
+  init({ brains, onStart, onType, onStop, onBargeIn, onReset }) {
+    const sel = $('brain');
+    for (const b of brains) sel.add(new Option(`${b.label} · ${b.approxMB} MB`, b.key));
+    $('start').onclick = onStart;
+    $('stop').onclick = onStop;
+    $('reset').onclick = onReset;
+    $('barge').onchange = (e) => onBargeIn(e.target.checked);
+    $('typeform').onsubmit = (e) => {
+      e.preventDefault();
+      const v = $('typein').value.trim();
+      if (v) { onType(v); $('typein').value = ''; }
+    };
+    if (!self.crossOriginIsolated) {
+      this.log('err', 'This page is not cross-origin isolated, so the brain runs on one thread (slower). Check the hosting headers.');
+    }
+  },
+
+  selectedBrain() { return $('brain').value; },
+
+  lockStart(on) {
+    $('start').disabled = on;
+    $('brain').disabled = on;
+    $('setup').hidden = on;
+  },
+
+  enableTyping(on) { $('typein').disabled = !on; $('send').disabled = !on; },
+
+  state(s) {
+    document.body.dataset.state = s;
+    $('status').textContent = LABELS[s] || s;
+  },
+
+  log(kind, text) {
+    const el = document.createElement('div');
+    el.className = `msg ${kind}`;
+    el.textContent = text;
+    const box = $('log');
+    box.append(el);
+    box.scrollTop = box.scrollHeight;
+    return el;
+  },
+
+  scroll() { const box = $('log'); box.scrollTop = box.scrollHeight; },
+
+  progressPlan(p) { plan = p; $('progress').hidden = false; this._renderProgress(); },
+
+  progress(key, group, loaded, total) {
+    progressFiles[key] = { group, loaded, total };
+    this._renderProgress();
+  },
+
+  progressDone(group) {
+    progressFiles[`${group}:done`] = { group, done: true };
+    this._renderProgress();
+  },
+
+  _renderProgress() {
+    for (const group of Object.keys(plan)) {
+      const files = Object.values(progressFiles).filter((f) => f.group === group);
+      const done = files.some((f) => f.done);
+      const loaded = files.reduce((a, f) => a + (f.loaded || 0), 0);
+      const total = files.reduce((a, f) => a + (f.total || 0), 0);
+      const pct = done ? 100 : total ? Math.min(99, (loaded / total) * 100) : 0;
+      const row = $(`p-${group}`);
+      if (!row) continue;
+      row.querySelector('i').style.width = `${pct}%`;
+      row.querySelector('em').textContent = done ? 'ready' : total ? `${(loaded / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB` : `~${plan[group]} MB`;
+    }
+  },
+
+  hud(v) {
+    const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+    if ('voiceToVoiceMs' in v) set('h-v2v', fmtMs(v.voiceToVoiceMs));
+    if ('sttMs' in v) set('h-stt', fmtMs(v.sttMs));
+    if ('firstTokenMs' in v) set('h-ftt', fmtMs(v.firstTokenMs));
+    if ('tokPerSec' in v) set('h-tps', fmtNum(v.tokPerSec));
+    if ('promptTokPerSec' in v) set('h-pps', fmtNum(v.promptTokPerSec, 0));
+    if ('rtf' in v) set('h-rtf', fmtNum(v.rtf, 2));
+    if ('cached' in v && v.cached) set('h-cache', v.cached);
+    if ('model' in v) set('h-model', `${v.model} · ${v.brainThreads} thr`);
+    if ('brainLoadMs' in v) set('h-load', fmtMs(v.brainLoadMs));
+  },
+};

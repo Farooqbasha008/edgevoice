@@ -1,0 +1,59 @@
+# EdgeVoice
+
+A voice assistant that runs entirely in the browser, on the CPU. No server, no GPU. Built for a 6th-gen Core i5 laptop with 4 GB RAM as the floor.
+
+| Stage | Model | Download |
+| --- | --- | --- |
+| Speech detection | Silero VAD v5 | 2 MB |
+| Speech-to-text | Moonshine tiny, int8 (transformers.js) | ~28 MB |
+| Brain | SmolLM2-135M-Instruct Q4_0 (llama.cpp via wllama) | 92 MB |
+| Voice | Kitten TTS nano 0.8, int8 | 28 MB |
+
+First visit is about 150 MB. Everything is cached after that, and the brain loads offline.
+
+## Run locally
+
+```bash
+npm install          # .npmrc skips install scripts (kitten pulls a Node runtime we never use)
+npm run dev          # http://localhost:5173
+```
+
+Open it in Chrome or Edge, click **Start**, allow the microphone, and talk.
+
+## Deploy
+
+The page must be **cross-origin isolated** (two headers), or WebAssembly runs single-threaded. The config files already set them.
+
+- **Vercel:** import the folder or repo. `vercel.json` sets the build and headers.
+- **Netlify:** import it. `netlify.toml` does the same.
+- **Any static host:** run `npm run build`, upload `dist/`, and send these on every response:
+  `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
+
+Models stream from the Hugging Face Hub (CORS-enabled), not from your host, so host bandwidth stays at about 25 MB per new visitor.
+
+## How it works (the embedded-systems parts)
+
+- **Fixed core budget.** Ears 1 thread, voice 1 thread, the brain gets the rest (2 on a 4-thread i5). No thread fights another.
+- **Wake on speech.** The VAD runs on 32 ms frames, and speech-to-text runs only after a turn ends.
+- **Clause streaming.** The reply is cut at the first comma or full stop, so the voice starts before the brain finishes.
+- **Prompt cache.** The persona is processed once at load. Each turn only reads the new words.
+- **Fast paths.** Time and date are answered without the model.
+- **Half-duplex by default.** The mic closes while the agent speaks, so it cannot hear itself. With headphones, turn on "Interrupt by voice" for barge-in.
+- **Graceful fallback.** If the voice model fails, the browser's own voice is used. If the mic is blocked, you can type.
+
+The **Performance** panel shows real numbers per turn: voice-to-voice latency, speech-to-text time, time to first word, tokens per second, prompt cache hits and voice real-time factor.
+
+## Files
+
+```
+index.html               page
+public/mic-processor.js  AudioWorklet: native rate → 16 kHz, 512-sample frames
+src/config.js            every tunable number (threads, models, VAD, persona)
+src/workers/ears.worker.js   VAD + speech-to-text
+src/workers/voice.worker.js  Kitten TTS, one-thread ONNX session
+src/brain.js             wllama chat, prompt cache, history
+src/text.js              clause splitter, speech cleanup, fast paths
+src/audio/player.js      gapless playback queue, instant stop
+src/main.js              turn state machine and latency timing
+src/ui.js, style.css     interface
+```

@@ -1,0 +1,129 @@
+// Ears: voice activity detection (Silero v5) + speech-to-text (Moonshine tiny).
+// One ONNX Runtime instance, one thread. Frames arrive straight from the audio
+// worklet through a MessagePort, so the main thread never touches raw audio.
+import { AutoModel, Tensor, env, pipeline } from '@huggingface/transformers';
+import { MODELS, RUNTIME, THREADS, VAD } from '../config.js';
+
+env.allowLocalModels = false;
+env.backends.onnx.wasm.wasmPaths = { ...RUNTIME.ortWasm };
+env.backends.onnx.wasm.numThreads = THREADS.ears;
+
+const FRAME_MS = (VAD.frame / VAD.sampleRate) * 1000;
+const send = (msg, transfer) => self.postMessage(msg, transfer || []);
+
+let vad = null;
+let stt = null;
+let vadState = null;
+let srTensor = null;
+
+// Recording state (fixed buffers, allocated once).
+const maxSamples = VAD.maxSpeechS * VAD.sampleRate;
+const speech = new Float32Array(maxSamples + VAD.sampleRate);
+let speechLen = 0;
+let recording = false;
+let silenceFrames = 0;
+let paused = false;
+const preRollFrames = Math.ceil(VAD.preRollMs / FRAME_MS);
+const preRoll = []; // ring of recent frames
+
+let queue = Promise.resolve(); // frames are processed strictly in order
+
+function progress(stage) {
+  return (p) => {
+    if (p?.status === 'progress' && p.total) send({ type: 'progress', stage, loaded: p.loaded, total: p.total, file: p.file });
+  };
+}
+
+async function load() {
+  const t0 = performance.now();
+  vad = await AutoModel.from_pretrained(MODELS.vad.id, {
+    config: { model_type: 'custom' }, dtype: 'fp32', device: 'wasm', progress_callback: progress('vad'),
+  });
+  resetVadState();
+  srTensor = new Tensor('int64', [BigInt(VAD.sampleRate)], []);
+  // Warm-up so the first real turn is not slowed by lazy initialisation.
+  const p0 = await vadProb(new Float32Array(VAD.frame));
+  send({ type: 'vad_ok', silenceProb: p0 });
+  resetVadState();
+  stt = await pipeline('automatic-speech-recognition', MODELS.stt.id, {
+    dtype: MODELS.stt.dtype, device: 'wasm', progress_callback: progress('stt'),
+  });
+  await stt(new Float32Array(VAD.sampleRate / 2), { max_new_tokens: 4 });
+  send({ type: 'ready', ms: performance.now() - t0 });
+}
+
+function resetVadState() {
+  vadState = new Tensor('float32', new Float32Array(2 * 1 * 128), [2, 1, 128]);
+}
+
+async function vadProb(frame) {
+  const input = new Tensor('float32', frame, [1, frame.length]);
+  const { output, stateN } = await vad({ input, sr: srTensor, state: vadState });
+  vadState = stateN;
+  return output.data[0];
+}
+
+async function onFrame(frame) {
+  if (!vad || paused) return;
+  const p = await vadProb(frame);
+
+  if (!recording) {
+    preRoll.push(frame);
+    if (preRoll.length > preRollFrames) preRoll.shift();
+    if (p >= VAD.enterProb) {
+      recording = true;
+      silenceFrames = 0;
+      speechLen = 0;
+      for (const f of preRoll) append(f);
+      preRoll.length = 0;
+      send({ type: 'speech_start', t: performance.now() });
+    }
+    return;
+  }
+
+  append(frame);
+  silenceFrames = p < VAD.exitProb ? silenceFrames + 1 : 0;
+  const silentMs = silenceFrames * FRAME_MS;
+  if (silentMs >= VAD.endSilenceMs || speechLen >= maxSamples) await endTurn(silentMs);
+}
+
+function append(frame) {
+  if (speechLen + frame.length <= speech.length) {
+    speech.set(frame, speechLen);
+    speechLen += frame.length;
+  }
+}
+
+async function endTurn(silentMs) {
+  recording = false;
+  const tEnd = performance.now(); // the moment we decided the user finished
+  // Drop most of the trailing silence, keep a little padding.
+  const trailing = Math.max(0, Math.floor(((silentMs - 120) / 1000) * VAD.sampleRate));
+  const len = Math.max(0, speechLen - trailing);
+  const voicedMs = (len / VAD.sampleRate) * 1000 - VAD.preRollMs;
+  silenceFrames = 0;
+  resetVadState();
+  if (voicedMs < VAD.minSpeechMs) { send({ type: 'speech_discarded', voicedMs }); return; }
+
+  const audio = speech.slice(0, len);
+  send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs });
+  // Moonshine produces about 6 tokens per second of speech; cap generation to stop runaway output.
+  const maxTokens = Math.ceil((len / VAD.sampleRate) * 6.5) + 6;
+  const out = await stt(audio, { max_new_tokens: maxTokens });
+  const text = (Array.isArray(out) ? out[0]?.text : out?.text || '').trim();
+  send({ type: 'transcript', text, sttMs: performance.now() - tEnd, tEnd });
+}
+
+self.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === 'init') {
+    m.port.onmessage = (ev) => { const f = ev.data; queue = queue.then(() => onFrame(f)).catch((err) => send({ type: 'error', message: String(err?.message || err) })); };
+    load().catch((err) => send({ type: 'error', stage: 'load', message: String(err?.message || err) }));
+  } else if (m.type === 'pause') {
+    paused = true; recording = false; speechLen = 0; preRoll.length = 0; resetVadState();
+  } else if (m.type === 'resume') {
+    paused = false;
+  } else if (m.type === 'config') {
+    Object.assign(VAD, m.vad || {});
+  }
+};

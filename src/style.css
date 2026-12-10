@@ -1,0 +1,59 @@
+:root {
+  --bg: #0e1116; --panel: #161b22; --line: #262d36; --text: #e6edf3; --dim: #8b949e;
+  --accent: #4fb7a8; --warn: #e3b341; --err: #f47067; --you: #1f3b57;
+  color-scheme: dark;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+main { max-width: 640px; margin: 0 auto; padding: max(16px, env(safe-area-inset-top)) 16px 32px; display: flex; flex-direction: column; gap: 14px; }
+header h1 { margin: 0; font-size: 22px; letter-spacing: .3px; }
+.sub { margin: 2px 0 0; color: var(--dim); font-size: 13px; }
+
+.orb-wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 8px 0; }
+.orb { width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center; background: radial-gradient(circle at 35% 35%, #2a3440, #12171d); border: 1px solid var(--line); }
+.orb span { width: 40px; height: 40px; border-radius: 50%; background: var(--dim); transition: transform .2s, background .2s; }
+.status { color: var(--dim); font-size: 14px; }
+[data-state="listening"] .orb span { background: var(--accent); animation: breathe 2.4s ease-in-out infinite; }
+[data-state="hearing"] .orb span { background: var(--accent); transform: scale(1.35); }
+[data-state="thinking"] .orb span { background: var(--warn); animation: pulse .7s ease-in-out infinite; }
+[data-state="speaking"] .orb span { background: #8cc8ff; animation: pulse .35s ease-in-out infinite; }
+[data-state="loading"] .orb span { background: var(--dim); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes breathe { 50% { transform: scale(1.12); } }
+@keyframes pulse { 50% { transform: scale(1.25); } }
+
+.setup { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.setup label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--dim); flex: 1 1 220px; }
+.note { flex-basis: 100%; margin: 0; color: var(--dim); font-size: 12px; }
+select, input, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
+button { cursor: pointer; }
+button:disabled, input:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); color: #06221d; border-color: transparent; font-weight: 600; padding: 9px 22px; }
+
+.progress { display: flex; flex-direction: column; gap: 6px; }
+.bar { display: grid; grid-template-columns: 52px 1fr 110px; gap: 8px; align-items: center; font-size: 12px; }
+.bar b { font-weight: 500; color: var(--dim); }
+.bar span { height: 6px; background: var(--panel); border-radius: 3px; overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+.bar em { font-style: normal; color: var(--dim); text-align: right; }
+
+.log { display: flex; flex-direction: column; gap: 8px; max-height: 42vh; overflow-y: auto; }
+.log:empty { display: none; }
+.msg { flex-shrink: 0; padding: 8px 12px; border-radius: 12px; max-width: 88%; white-space: pre-wrap; word-wrap: break-word; }
+.msg.user { align-self: flex-end; background: var(--you); }
+.msg.agent { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); min-height: 1.45em; }
+.msg.sys { align-self: center; color: var(--dim); font-size: 12px; text-align: center; max-width: 100%; }
+.msg.err { align-self: center; color: var(--err); font-size: 12px; text-align: center; max-width: 100%; }
+
+.typeform { display: flex; gap: 8px; }
+.typeform input { flex: 1; min-width: 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; }
+.toggle { color: var(--dim); display: flex; gap: 6px; align-items: center; }
+
+.hud { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+.hud summary { cursor: pointer; color: var(--dim); font-size: 13px; }
+.hud dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px 14px; margin: 10px 0 2px; }
+.hud dl div.wide { grid-column: 1 / -1; }
+.hud dt { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
+.hud dd { margin: 0; font-variant-numeric: tabular-nums; font-size: 16px; }
