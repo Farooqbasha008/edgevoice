@@ -2,6 +2,8 @@
 // wllama runs inference in its own worker, so this module only orchestrates.
 import { Wllama } from '@wllama/wllama';
 import { BRAIN, MODELS, RUNTIME, THREADS } from './config.js';
+import { exampleMessages, systemPrompt } from './agent/persona.js';
+import { looksLikeToolCall, parseToolCall } from './agent/toolcall.js';
 
 // One loaded model: a wllama instance plus its metadata.
 async function loadEngine(model, onProgress) {
@@ -44,14 +46,14 @@ export class Brain {
   }
 
   /**
-   * Prime the persona into the KV cache (so turn one only reads the user's words) and run a
-   * short timed generation: decode speed on this device decides whether a bigger brain fits.
+   * Prime the persona card and examples into the KV cache (so turn one only reads the user's
+   * words) and run a short timed generation to measure decode speed on this device.
    */
   async _prime() {
     const t0 = performance.now();
     let timings = null;
     await this.llm.createChatCompletion({
-      messages: [{ role: 'system', content: this._system() }, { role: 'user', content: 'Say hello in one short sentence.' }],
+      messages: this._messages('Say hello in one short sentence.', []),
       temperature: 0, max_tokens: 16, cache_prompt: true, stream: true,
       onData: (c) => { if (c.timings) timings = c.timings; },
     });
@@ -66,14 +68,18 @@ export class Brain {
     return [...this.history].reverse().find((m) => m.role === 'assistant')?.content || '';
   }
 
-  _system() {
-    const now = new Date();
-    return `${BRAIN.persona} Today is ${now.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}.`;
+  /** Record a turn the harness answered itself (a tool), so the conversation stays coherent. */
+  remember(userText, reply) {
+    this.history.push({ role: 'user', content: userText }, { role: 'assistant', content: reply });
   }
 
-  _messages(userText) {
-    const keep = this.history.slice(-BRAIN.keepTurns * 2);
-    return [{ role: 'system', content: this._system() }, ...keep, { role: 'user', content: userText }];
+  /**
+   * Prompt layout, fixed part first so the KV cache reuses it on every turn:
+   *   [persona card + tool list] [example exchanges] | [last N turns] [this user turn]
+   */
+  _messages(userText, history = this.history) {
+    const keep = history.slice(-BRAIN.keepTurns * 2);
+    return [{ role: 'system', content: systemPrompt() }, ...exampleMessages(), ...keep, { role: 'user', content: userText }];
   }
 
   async _run(messages, extra = {}) {
@@ -89,8 +95,12 @@ export class Brain {
    *  - looping: generation stops if a sentence repeats one already said in this reply
    *    or in the previous reply (and sampling penalises recently used tokens).
    * Text after the stop point is never passed to onText, so it is never spoken.
+   *
+   * Tool calls: the first characters decide the mode. A reply that opens with a call
+   * ("[get_time()]") is buffered, never spoken, and generation stops as soon as the call is
+   * complete; it is returned as toolCall for the harness to run.
    */
-  async reply(userText, { onText, signal } = {}) {
+  async reply(userText, { onText, signal, record = true } = {}) {
     const t0 = performance.now();
     const stopper = new AbortController();
     const onOuterAbort = () => stopper.abort();
@@ -102,6 +112,9 @@ export class Brain {
     let timings = null;
     let stopReason = 'eos';
     let done = false;
+    let raw = '';
+    let mode = null; // null = undecided, 'text', 'tool'
+    let toolCall = null;
 
     const accept = (delta) => {
       const next = text + delta;
@@ -135,10 +148,29 @@ export class Brain {
         stream: true,
         onData: (chunk) => {
           if (chunk.timings) timings = chunk.timings;
-          const delta = chunk.choices?.[0]?.delta?.content;
-          if (done || !delta) return;
+          const choice = chunk.choices?.[0];
+          // If the engine itself recognised a structured call, take it directly.
+          const tc = choice?.delta?.tool_calls?.[0]?.function;
+          if (tc?.name && !done) {
+            mode = 'tool';
+            raw += JSON.stringify({ name: tc.name, arguments: tc.arguments || '{}' });
+          }
+          const delta = choice?.delta?.content;
+          if (done || (!delta && !tc)) return;
           if (firstTokenMs === null) firstTokenMs = performance.now() - t0;
-          if (!accept(delta)) { done = true; stopper.abort(); }
+          if (delta) raw += delta;
+          if (mode === null) {
+            const looks = looksLikeToolCall(raw);
+            if (looks === null) return; // wait for a few more characters
+            mode = looks ? 'tool' : 'text';
+            if (mode === 'text') { if (!accept(raw.replace(/<\|[^|>]*\|>/g, ''))) { done = true; stopper.abort(); } return; }
+          }
+          if (mode === 'tool') {
+            const call = parseToolCall(raw);
+            if (call) { toolCall = call; stopReason = 'tool_call'; done = true; stopper.abort(); }
+            return;
+          }
+          if (!accept(delta.replace(/<\|[^|>]*\|>/g, ''))) { done = true; stopper.abort(); }
         },
       });
       if (!done && timings?.predicted_n >= BRAIN.maxReplyTokens) stopReason = 'max_tokens';
@@ -149,9 +181,15 @@ export class Brain {
     }
     const aborted = !!signal?.aborted;
     if (aborted) stopReason = 'interrupted';
+    // A reply that looked like a call but never completed one: say it plainly instead.
+    if (mode === 'tool' && !toolCall && !aborted) {
+      toolCall = { error: 'incomplete call', raw };
+      stopReason = 'bad_tool_call';
+    }
+    if (mode === null && raw.trim() && !aborted) { text = raw.replace(/<\|[^|>]*\|>/g, ''); onText?.(text); }
     const clean = text.trim();
     // Barge-in keeps only what was actually generated, so history matches what the user heard.
-    if (clean) this.history.push({ role: 'user', content: userText }, { role: 'assistant', content: clean });
+    if (clean && record) this.history.push({ role: 'user', content: userText }, { role: 'assistant', content: clean });
     this.lastStats = {
       firstTokenMs,
       totalMs: performance.now() - t0,
@@ -162,7 +200,7 @@ export class Brain {
       predictedTokens: timings?.predicted_n ?? null,
       stopReason,
     };
-    return { text: clean, stats: this.lastStats, aborted };
+    return { text: clean, stats: this.lastStats, aborted, toolCall };
   }
 
   reset() { this.history = []; }

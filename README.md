@@ -58,6 +58,21 @@ src/main.js              turn state machine and latency timing
 src/ui.js, style.css     interface
 ```
 
+## Agent harness (src/agent/)
+
+The brain is LFM2.5-230M (149 MB), chosen because it follows instructions best per megabyte
+and writes tool calls natively without a slow "thinking" phase. A 230M model knows little, so the
+harness supplies what it can't: identity, exact answers and actions. The model only picks and phrases.
+
+- `persona.js` - the persona card and a few example exchanges. Fixed text, processed once at load and
+  reused from the KV cache, so it costs nothing per turn.
+- `tools.js` - deterministic tools (time, date, timers, calculator). The model calls one, the harness
+  runs it and speaks its sentence directly: no second model pass.
+- `toolcall.js` - detects a call from the first characters of a reply (it is never spoken) and parses
+  LFM2.5's Pythonic format, a JSON form, or the engine's own structured call.
+- `bench.js` - 16 scripted questions with expected behaviour (identity, tool choice, chat), scored on
+  your device during `?selftest` and logged as `bench_case` / `bench_summary`.
+
 ## Telemetry and self-test
 
 Every stage logs structured events (load times, per-turn timeline, per-clause voice timing, VAD cost,

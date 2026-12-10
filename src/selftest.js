@@ -1,18 +1,14 @@
 // Self-test: measures every stage on this device with no human in the loop.
 // 1) voice: synthesize fixed sentences   2) ears: transcribe that audio back (loopback, gives WER)
-// 3) brain: fixed prompts                4) one full spoken turn end to end
+// 3) brain: scored test bench            4) one full spoken turn end to end
 // Everything is logged as telemetry events named selftest_*.
 import { telemetry } from './telemetry.js';
+import { runBench } from './agent/bench.js';
 
 const SENTENCES = [
   'Hello! How can I help you today?',
   'The meeting moved to three thirty, so we still have time for lunch.',
   'Small models can run on an ordinary laptop, without a graphics card, and still sound natural.',
-];
-const PROMPTS = [
-  'Hi there!',
-  'What is a good name for a black cat?',
-  'Give me one tip to sleep better.',
 ];
 
 const words = (s) => s.toLowerCase().replace(/[^a-z0-9' ]+/g, ' ').split(/\s+/).filter(Boolean);
@@ -62,20 +58,18 @@ export async function runSelfTest(hooks, say) {
     if (summary.stt.length) say(`Ears (loopback): word error ${summary.stt.map((x) => (x === null ? 'err' : `${Math.round(x * 100)}%`)).join(', ')}`);
   }
 
-  // 3: brain alone.
+  // 3: brain test bench: identity, tool choice and chat, scored against expectations.
   const brain = hooks.brain;
   brain.reset();
-  for (const p of PROMPTS) {
-    const { text, stats } = await brain.reply(p);
-    summary.llm.push(stats);
-    telemetry.log('selftest_llm', { prompt: p, reply: text.slice(0, 300), ...stats, tokens: Math.round((stats.tokPerSec || 0) * ((stats.totalMs - (stats.firstTokenMs || 0)) / 1000)) });
-  }
-  brain.reset();
+  const bench = await runBench(brain, (rec) => telemetry.log('bench_case', rec));
+  telemetry.log('bench_summary', bench);
+  summary.llm.push({ firstTokenMs: bench.avgFirstTokenMs });
+  say(`Brain test: ${bench.passed}/${bench.total} passed (who-am-I ${bench.identity}, tools ${bench.tools}, chat ${bench.chat}).`);
+  for (const f of bench.failed.slice(0, 6)) say(`  ✗ ${f}`);
   const avg = (k) => summary.llm.reduce((a, s) => a + (s[k] || 0), 0) / summary.llm.length;
-  say(`Brain: first word ${Math.round(avg('firstTokenMs'))} ms, ${avg('tokPerSec').toFixed(1)} tokens/s`);
 
   // 4: one full turn, spoken out loud (typed input, so no mic needed).
-  const t = await hooks.turn('Hi! Tell me something fun in one sentence.');
+  const t = await hooks.turn('Who are you?');
   brain.reset();
   const firstAudio = t.firstAudioAt ? t.firstAudioAt - t.tEnd : null;
   say(`Full turn: first sound after ${firstAudio ? Math.round(firstAudio) : '–'} ms, ${t.gaps} gaps`);
@@ -86,7 +80,9 @@ export async function runSelfTest(hooks, say) {
     ttsXRealtime: summary.tts.length ? summary.tts.length / summary.tts.reduce((a, b) => a + b, 0) : null,
     sttWer: summary.stt.length ? summary.stt.reduce((a, b) => a + (b ?? 1), 0) / summary.stt.length : null,
     llmFirstTokenMs: avg('firstTokenMs'),
-    llmTokPerSec: avg('tokPerSec'),
+    llmTokPerSec: hooks.brain.lastStats?.tokPerSec ?? null,
+    benchPassed: bench.passed,
+    benchTotal: bench.total,
     turnFirstAudioMs: firstAudio,
     turnGaps: t.gaps,
   };

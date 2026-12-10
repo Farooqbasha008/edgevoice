@@ -8,6 +8,7 @@ import { BRAIN, MODELS, THREADS, VAD, VOICE } from './config.js';
 import { ui } from './ui.js';
 import { DEBUG, probeDevice, startWatchers, telemetry } from './telemetry.js';
 import { runSelfTest, wer } from './selftest.js';
+import { toolByName } from './agent/tools.js';
 
 const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSince: performance.now() };
 let ctx, player, ears, voice, brain, micStream;
@@ -171,14 +172,17 @@ function onEars(m) {
 
 // ---------- a turn ----------
 
-async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audioMs = null, source = 'voice' } = {}) {
+async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audioMs = null, source = 'voice', scripted = null } = {}) {
   if (turn) interrupt('new turn');
   const id = ++S.turn;
   turn = {
     id, tEnd, sttMs, speechMs: audioMs, source, sent: 0, got: 0, llmDone: false, firstAudioAt: null, firstClauseAt: null,
     abort: new AbortController(), firstTokenMs: null, clauses: [], gaps: 0, gapMs: 0, synthMs: 0, audioMs: 0,
   };
-  ui.log('user', userText);
+  if (!scripted) ui.log('user', userText);
+  // Half-duplex: keep the mic deaf while Nova speaks, also for typed turns and announcements,
+  // or she would hear herself and answer her own voice.
+  if (!S.bargeIn) ears?.postMessage({ type: 'pause' });
   setState('thinking');
   player.beginTurn();
   const bubble = ui.log('agent', '');
@@ -191,8 +195,17 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
     voice.postMessage({ type: 'speak', text: clause, id: t.sent, turn: id });
   };
 
+  // Announcements (a timer going off) are spoken without asking the brain.
+  if (scripted) {
+    bubble.textContent = scripted;
+    say(scripted);
+    t.llmDone = true; t.replyChars = scripted.length; t.replyText = scripted;
+    reportTurn(); maybeFinishTurn();
+    return id;
+  }
+
   const splitter = new ClauseSplitter(say);
-  const { text, stats, aborted } = await brain.reply(userText, {
+  const { text, stats, aborted, toolCall } = await brain.reply(userText, {
     signal: t.abort.signal,
     onText: (d) => {
       if (turn?.id !== id) return;
@@ -206,12 +219,49 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
   t.replyChars = text.length;
   t.replyText = text;
   if (turn?.id !== id) { finishTurnLog(t, 'interrupted'); return id; }
+  if (toolCall && !aborted) {
+    // The brain chose a tool: run it and speak its answer directly (no second model pass).
+    const r = runTool(toolCall);
+    t.tool = { name: toolCall.name || null, args: toolCall.args || null, ok: !r.error, error: r.error || null, ms: r.ms };
+    if (t.firstTokenMs === null) t.firstTokenMs = performance.now() - t.tEnd;
+    bubble.textContent = r.say;
+    say(r.say);
+    brain.remember(userText, r.say);
+    t.replyChars = r.say.length; t.replyText = r.say;
+    t.llmDone = true;
+    reportTurn(); maybeFinishTurn();
+    return id;
+  }
   if (!aborted) splitter.flush();
   bubble.textContent = text || (aborted ? '…' : '(no reply)');
   t.llmDone = true;
   reportTurn();
   maybeFinishTurn();
   return id;
+}
+
+/** Execute a parsed tool call. Unknown tools and bad arguments degrade to a spoken apology. */
+function runTool(call) {
+  const t0 = performance.now();
+  const tool = call.name && toolByName(call.name);
+  let r;
+  if (call.error || !tool) r = { say: "Sorry, I didn't manage to do that.", error: call.error || `unknown tool ${call.name}` };
+  else {
+    try { r = tool.run(call.args || {}, { onTimer: onTimerDone }); }
+    catch (err) { r = { say: "Sorry, I didn't manage to do that.", error: String(err?.message || err) }; }
+  }
+  r.ms = performance.now() - t0;
+  telemetry.log('tool', { name: call.name || null, args: call.args || null, ok: !r.error, error: r.error || null, ms: r.ms, raw: (call.raw || '').slice(0, 200) });
+  return r;
+}
+
+function onTimerDone({ label }) {
+  const text = label ? `Your ${label} timer is done.` : 'Your timer is done.';
+  telemetry.log('timer_done', { label: !!label });
+  ui.log('sys', `⏰ ${text}`);
+  // Speak it as soon as Nova is not busy talking.
+  const go = () => { if (turn || S.state === 'loading' || S.state === 'off') { setTimeout(go, 500); return; } runTurn('', { source: 'timer', scripted: text }); };
+  go();
 }
 
 function onVoice(m) {
@@ -262,7 +312,7 @@ function finishTurnLog(t, outcome) {
     speechMs: t.speechMs, sttMs: t.sttMs,
     firstTokenMs: t.firstTokenMs, firstClauseMs: t.firstClauseAt, firstAudioMs: t.firstAudioAt ? t.firstAudioAt - t.tEnd : null,
     endMs: performance.now() - t.tEnd,
-    llm: t.llm, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
+    llm: t.llm, tool: t.tool || null, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
     tts: { clauses: t.clauses.length, synthMs: t.synthMs, audioMs: t.audioMs, rtf: t.audioMs ? t.synthMs / t.audioMs : null },
     clauses: t.clauses, gaps: t.gaps, gapMs: t.gapMs, nativeVoice: S.nativeVoice,
   });
