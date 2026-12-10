@@ -68,6 +68,10 @@ harness supplies what it can't: identity, exact answers and actions. The model o
   reused from the KV cache, so it costs nothing per turn.
 - `tools.js` - deterministic tools (time, date, timers, calculator). The model calls one, the harness
   runs it and speaks its sentence directly: no second model pass.
+- `router.js` + `harness.js` - intent gate: tools are only possible when the words ask for one
+  (time, date, timer, maths, remember/recall/forget); otherwise the tool-call token is blocked at the
+  sampler. A call to a tool the gate didn't allow is swapped (argument-free tools) or rejected and
+  answered in plain speech. Live turns and the bench both go through `think()`.
 - `toolcall.js` - detects a call from the first characters of a reply (it is never spoken) and parses
   LFM2.5's Pythonic format, a JSON form, or the engine's own structured call.
 - `bench.js` - 16 scripted questions with expected behaviour (identity, tool choice, chat), scored on

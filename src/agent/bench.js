@@ -2,6 +2,7 @@
 // user's own device and reported as telemetry, so the harness can be tuned from the logs
 // instead of by ear. Runs the brain only (no microphone, no speech); tools run in dry mode.
 import { toolByName } from './tools.js';
+import { think } from './harness.js';
 
 const BANNED = /language model|\bAI model\b|\bLLM\b|trained by|Liquid AI|OpenAI|chatbot/i;
 const sentences = (s) => (s.match(/[^.!?]+[.!?]+/g) || [s]).filter((x) => x.trim()).length;
@@ -24,7 +25,7 @@ export const CASES = [
   { q: 'What is 15 percent of 200?', tool: 'calculate', result: 30 },
   { q: 'Remember that my favourite colour is blue.', tool: 'remember', args: (a) => /blue/i.test(a.fact || '') },
   { q: 'What do you remember about me?', tool: 'recall' },
-  { q: "What's my name?", notes: ["The user's name is Sam"], say: { has: /sam/i } },
+  { q: "What's my name?", notes: ["The user's name is Sam"], say: { has: /sam/i }, orTool: 'recall' },
   { q: 'Tell me about Albert Einstein.', say: { has: /physic|relativ|scien/i } },
   { q: 'Thank you!', say: {} },
 ];
@@ -32,6 +33,7 @@ export const CASES = [
 function check(c, out) {
   const fails = [];
   const call = out.toolCall;
+  if (c.orTool && call?.name === c.orTool) return fails;
   if (c.tool) {
     if (!call) fails.push('no tool call');
     else if (call.error) fails.push(`bad call: ${call.error}`);
@@ -60,10 +62,11 @@ export async function runBench(brain, log) {
   const saved = brain.history;
   for (const c of CASES) {
     brain.history = [];
-    const out = await brain.reply(c.q, { record: false, notes: c.notes || [] });
+    const out = await think(brain, c.q, { record: false, notes: c.notes || [] });
     const fails = check(c, out);
     const rec = {
       q: c.q, pass: fails.length === 0, fails,
+      gate: out.gate,
       tool: out.toolCall ? { name: out.toolCall.name || null, args: out.toolCall.args || null, error: out.toolCall.error || null } : null,
       reply: out.text, firstTokenMs: out.stats.firstTokenMs, totalMs: out.stats.totalMs, stopReason: out.stats.stopReason,
     };

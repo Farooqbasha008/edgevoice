@@ -10,6 +10,7 @@ import { DEBUG, probeDevice, startWatchers, telemetry } from './telemetry.js';
 import { runSelfTest, wer } from './selftest.js';
 import { toolByName } from './agent/tools.js';
 import { memory } from './agent/memory.js';
+import { think } from './agent/harness.js';
 import { requestPersistence, storageReport } from './storage.js';
 
 const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSince: performance.now() };
@@ -169,7 +170,17 @@ function onEars(m) {
     telemetry.log('stt', { model: earsChoice().key, ms: m.sttMs, runMs: m.sttRunMs, audioMs: m.audioMs, rtf: m.sttRunMs / Math.max(m.audioMs, 1), chars: m.text.length, ...m.level, text: telemetry.text(m.text) });
     if (S.earsTest) { earsTestStep(m); return; }
     if (!m.text || !/[a-z0-9]/i.test(m.text)) { resumeListening(); return; }
+    const echo = echoScore(m.text);
+    if (echo) {
+      // Nova's own voice came back through the mic (speakers, room echo): ignore it.
+      telemetry.log('echo_dropped', { ...echo, text: telemetry.text(m.text) });
+      setState('listening');
+      resumeListening();
+      return;
+    }
     runTurn(m.text, { tEnd: fromWall(m.tEnd), sttMs: m.sttMs, audioMs: m.audioMs });
+  } else if (m.type === 'compared') {
+    pending.get(`cmp:${m.id}`)?.(m);
   } else if (m.type === 'transcribed') {
     pending.get(`stt:${m.id}`)?.(m);
   } else if (m.type === 'stats') {
@@ -221,7 +232,7 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
   const tm = performance.now();
   const notes = (await memory.recall(userText, 2).catch(() => [])).map((f) => f.text);
   t.memory = { notes: notes.length, ms: performance.now() - tm };
-  const { text, stats, aborted, toolCall } = await brain.reply(userText, {
+  const { text, stats, aborted, toolCall, gate } = await think(brain, userText, {
     notes,
     signal: t.abort.signal,
     onText: (d) => {
@@ -233,6 +244,7 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
     },
   });
   t.llm = stats;
+  t.gate = gate;
   t.replyChars = text.length;
   t.replyText = text;
   t.userText = userText;
@@ -320,6 +332,7 @@ function maybeFinishTurn(native = false) {
   if (native && speechSynthesis.speaking) return;
   const t = turn;
   turn = null;
+  if (t.replyText) S.lastSpoken = { text: t.replyText, endedAt: performance.now() };
   finishTurnLog(t, 'done');
   // Episodic memory: a dated log of real conversations (not tests or announcements).
   if (t.userText && (t.source === 'voice' || t.source === 'typed')) {
@@ -336,10 +349,27 @@ function finishTurnLog(t, outcome) {
     speechMs: t.speechMs, sttMs: t.sttMs,
     firstTokenMs: t.firstTokenMs, firstClauseMs: t.firstClauseAt, firstAudioMs: t.firstAudioAt ? t.firstAudioAt - t.tEnd : null,
     endMs: performance.now() - t.tEnd,
-    llm: t.llm, tool: t.tool ? { ...t.tool, args: toolByName(t.tool.name)?.private ? null : t.tool.args } : null, memory: t.memory || null, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
+    llm: t.llm, gate: t.gate || null, tool: t.tool ? { ...t.tool, args: toolByName(t.tool.name)?.private ? null : t.tool.args } : null, memory: t.memory || null, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
     tts: { clauses: t.clauses.length, synthMs: t.synthMs, audioMs: t.audioMs, rtf: t.audioMs ? t.synthMs / t.audioMs : null },
     clauses: t.clauses, gaps: t.gaps, gapMs: t.gapMs, nativeVoice: S.nativeVoice,
   });
+}
+
+/**
+ * Software echo guard, the embedded fallback when acoustic echo cancellation is not enough:
+ * shortly after Nova stops talking, a transcript made mostly of words she just said is her own
+ * voice picked up by the mic, not the user.
+ */
+function echoScore(text) {
+  const last = S.lastSpoken;
+  if (!last) return null;
+  const sinceMs = performance.now() - last.endedAt;
+  if (sinceMs > 4000) return null;
+  const said = new Set(last.text.toLowerCase().match(/[a-z0-9']+/g) || []);
+  const heard = text.toLowerCase().match(/[a-z0-9']+/g) || [];
+  if (!heard.length) return null;
+  const overlap = heard.filter((w) => said.has(w)).length / heard.length;
+  return overlap >= 0.5 ? { overlap: Math.round(overlap * 100) / 100, sinceMs: Math.round(sinceMs) } : null;
 }
 
 function resumeListening() {
@@ -428,27 +458,45 @@ const EARS_SENTENCES = [
 
 function startEarsTest() {
   if (!S.earsReady || S.state !== 'listening') return;
-  S.earsTest = { i: 0, errs: [], model: earsChoice().key };
-  telemetry.log('ears_test', { phase: 'start', model: S.earsTest.model });
-  ui.log('sys', `Ears test: read each sentence aloud, at your normal pace (${EARS_SENTENCES.length} sentences).`);
+  S.earsTest = { i: 0, rows: [] };
+  telemetry.log('ears_test', { phase: 'start', model: earsChoice().key });
+  ui.log('sys', `Ears test: read each sentence aloud at your normal pace (${EARS_SENTENCES.length} sentences). Each one is also run through the other speech models, so the first sentence takes a little longer while they download.`);
   ui.log('sys', `1. “${EARS_SENTENCES[0]}”`);
 }
 
-function earsTestStep(m) {
+async function earsTestStep(m) {
   const T = S.earsTest;
   const said = EARS_SENTENCES[T.i];
-  const e = wer(said, m.text || '');
-  T.errs.push(e);
-  telemetry.log('ears_test', { phase: 'sentence', model: T.model, i: T.i, wer: e, heard: m.text, said, ms: m.sttRunMs, audioMs: m.audioMs, ...m.level });
+  const mine = earsChoice().key;
+  ears.postMessage({ type: 'pause' }); // compare without the mic racing ahead
   ui.log('user', m.text || '(nothing)');
-  ui.log('sys', `Heard ${Math.round((1 - e) * 100)}% of the words right.`);
+  const row = { [mine]: { wer: wer(said, m.text || ''), ms: m.sttRunMs } };
+  telemetry.log('ears_test', { phase: 'sentence', model: mine, i: T.i, wer: row[mine].wer, heard: m.text, said, ms: m.sttRunMs, audioMs: m.audioMs, ...m.level });
+  ui.log('sys', 'Comparing with the other speech models…');
+  const cmp = await new Promise((resolve) => {
+    const id = Math.random().toString(36).slice(2, 8);
+    pending.set(`cmp:${id}`, resolve);
+    ears.postMessage({ type: 'compare', id, keys: MODELS.ears.map((x) => x.key) });
+  });
+  for (const r of cmp.results || []) {
+    row[r.key] = { wer: wer(said, r.text || ''), ms: r.ms };
+    telemetry.log('ears_test', { phase: 'sentence', model: r.key, i: T.i, wer: row[r.key].wer, heard: r.text, said, ms: r.ms, loadMs: r.loadMs, audioMs: m.audioMs });
+  }
+  if (cmp.error) telemetry.log('error', { where: 'ears_compare', message: cmp.error });
+  T.rows.push(row);
+  ui.log('sys', Object.entries(row).map(([k, v]) => `${k}: ${Math.round((1 - v.wer) * 100)}% right, ${(v.ms / 1000).toFixed(1)} s`).join(' · '));
   T.i++;
   if (T.i < EARS_SENTENCES.length) {
     ui.log('sys', `${T.i + 1}. “${EARS_SENTENCES[T.i]}”`);
   } else {
-    const avg = T.errs.reduce((a, b) => a + b, 0) / T.errs.length;
-    telemetry.log('ears_test', { phase: 'done', model: T.model, wer: avg });
-    ui.log('sys', `Ears test done: ${Math.round(avg * 100)}% word error with ${T.model}.`);
+    const keys = Object.keys(T.rows[0]);
+    const summary = keys.map((k) => {
+      const v = T.rows.map((r) => r[k]).filter(Boolean);
+      return { model: k, wer: v.reduce((a, x) => a + x.wer, 0) / v.length, ms: v.reduce((a, x) => a + x.ms, 0) / v.length };
+    });
+    telemetry.log('ears_test', { phase: 'done', summary });
+    ui.log('sys', `Ears test done. ${summary.map((x) => `${x.model}: ${Math.round(x.wer * 100)}% word error, ${(x.ms / 1000).toFixed(1)} s`).join(' · ')}`);
+    ears.postMessage({ type: 'compare_done' });
     S.earsTest = null;
     telemetry.flush();
   }

@@ -64,5 +64,5 @@ export const BRAIN = {
 export const VOICE = {
   firstClauseMinChars: 12, // speak the first clause as early as possible
   clauseMinChars: 40,      // later clauses can be longer
-  echoTailMs: 350,         // keep the mic closed this long after the agent stops talking
+  echoTailMs: 700,         // keep the mic closed this long after the agent stops talking
 };

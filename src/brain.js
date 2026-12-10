@@ -38,6 +38,7 @@ export class Brain {
     const model = MODELS.brain;
     const e = await loadEngine(model, onProgress);
     this._use(e);
+    this.toolBan = await this._toolBanBias();
     const hibernate = await this._restorePersona();
     const bench = await this._prime();
     if (!hibernate.restored) Object.assign(hibernate, await this._savePersona());
@@ -87,6 +88,18 @@ export class Brain {
     }
   }
 
+  /** Logit bias that makes the tool-call start token impossible (sampler-level gate). */
+  async _toolBanBias() {
+    const bias = {};
+    try {
+      for (const s of ['<|tool_call_start|>']) {
+        const ids = await this.llm.tokenize(s, { parseSpecial: true });
+        if (ids.length === 1) bias[String(ids[0])] = -100;
+      }
+    } catch { /* engine without tokenize: the text-mode guard below still applies */ }
+    return bias;
+  }
+
   _use(e) {
     this.llm = e.llm;
     this.model = e.model;
@@ -128,10 +141,20 @@ export class Brain {
    *   [persona card + tool list] [example exchanges] | [last N turns] [this user turn]
    */
   _messages(userText, history = this.history, notes = []) {
-    const keep = history.slice(-BRAIN.keepTurns * 2);
+    // Block eviction: when the window is full, drop the oldest HALF at once instead of one turn
+    // per turn. Dropping one turn every turn changes the start of the history each time, so the
+    // engine must re-read all of it (~4 s at ~100 tokens/s); dropping in blocks keeps the cached
+    // prompt valid for several turns in a row, re-reading only occasionally.
+    const max = BRAIN.keepTurns * 2;
+    if (history === this.history) {
+      this.base = Math.min(this.base || 0, history.length);
+      if (history.length - this.base > max) this.base = history.length - max / 2;
+      if (this.base % 2) this.base++; // keep user/assistant pairs together
+    }
+    const keep = history === this.history ? history.slice(this.base) : history.slice(-max);
     // Recalled facts ride along with this turn only (never in the fixed prefix, so the cached
     // persona stays valid, and never in history, so they don't pile up).
-    const content = notes.length ? `${notes.map((n) => `Memory: ${n}`).join('\n')}\n${userText}` : userText;
+    const content = notes.length ? `(You remember: ${notes.join('. ')}.)\n${userText}` : userText;
     return [{ role: 'system', content: systemPrompt() }, ...exampleMessages(), ...keep, { role: 'user', content }];
   }
 
@@ -153,7 +176,7 @@ export class Brain {
    * ("[get_time()]") is buffered, never spoken, and generation stops as soon as the call is
    * complete; it is returned as toolCall for the harness to run.
    */
-  async reply(userText, { onText, signal, record = true, notes = [] } = {}) {
+  async reply(userText, { onText, signal, record = true, notes = [], allowTools = true } = {}) {
     const t0 = performance.now();
     const stopper = new AbortController();
     const onOuterAbort = () => stopper.abort();
@@ -199,6 +222,7 @@ export class Brain {
         cache_prompt: true,
         abortSignal: stopper.signal,
         stream: true,
+        ...(allowTools ? {} : { logit_bias: this.toolBan || {} }),
         onData: (chunk) => {
           if (chunk.timings) timings = chunk.timings;
           const choice = chunk.choices?.[0];
@@ -212,18 +236,19 @@ export class Brain {
           if (done || (!delta && !tc)) return;
           if (firstTokenMs === null) firstTokenMs = performance.now() - t0;
           if (delta) raw += delta;
+          if (mode === null && !allowTools) mode = 'text';
           if (mode === null) {
             const looks = looksLikeToolCall(raw);
             if (looks === null) return; // wait for a few more characters
             mode = looks ? 'tool' : 'text';
-            if (mode === 'text') { if (!accept(raw.replace(/<\|[^|>]*\|>/g, ''))) { done = true; stopper.abort(); } return; }
+            if (mode === 'text') { if (!accept(cleanDelta(raw))) { done = true; stopper.abort(); } return; }
           }
           if (mode === 'tool') {
             const call = parseToolCall(raw);
             if (call) { toolCall = call; stopReason = 'tool_call'; done = true; stopper.abort(); }
             return;
           }
-          if (!accept(delta.replace(/<\|[^|>]*\|>/g, ''))) { done = true; stopper.abort(); }
+          if (!accept(cleanDelta(delta))) { done = true; stopper.abort(); }
         },
       });
       if (!done && timings?.predicted_n >= BRAIN.maxReplyTokens) stopReason = 'max_tokens';
@@ -256,7 +281,7 @@ export class Brain {
     return { text: clean, stats: this.lastStats, aborted, toolCall };
   }
 
-  reset() { this.history = []; }
+  reset() { this.history = []; this.base = 0; }
 }
 
 // Split into sentences. With completeOnly, an unfinished trailing sentence is dropped.
@@ -267,3 +292,8 @@ function sentences(text, completeOnly = false) {
   return out;
 }
 const norm = (s) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
+
+/** Special tokens and stray call syntax must never reach the voice. */
+function cleanDelta(s) {
+  return s.replace(/<\|[^|>]*\|>/g, '').replace(/\[[a-z_]+\([^)\]]*\)\]/gi, '');
+}

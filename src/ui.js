@@ -135,7 +135,7 @@ export const ui = {
     if ('brainLoadMs' in v) set('h-load', fmtMs(v.brainLoadMs));
     if (v.selftest) {
       const r = v.selftest;
-      set('h-self', `voice ${fmtNum(r.ttsXRealtime, 0)}× RT · ears WER ${r.sttWer == null ? '–' : Math.round(r.sttWer * 100) + '%'} · brain test ${r.benchPassed ?? '–'}/${r.benchTotal ?? '–'} · first sound ${fmtMs(r.turnFirstAudioMs)}`);
+      set('h-self', `voice ${fmtNum(r.ttsXRealtime, 0)}× RT · ears WER ${r.sttWer == null ? '–' : Math.round(r.sttWer * 100) + '%'} · brain test ${r.benchPassed ?? '–'}/${r.benchTotal ?? '–'}`);
     }
   },
 };

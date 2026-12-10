@@ -1,6 +1,6 @@
 // Self-test: measures every stage on this device with no human in the loop.
 // 1) voice: synthesize fixed sentences   2) ears: transcribe that audio back (loopback, gives WER)
-// 3) brain: scored test bench            4) one full spoken turn end to end
+// 3) brain: scored test bench. Silent: nothing is played, and the microphone is paused throughout.
 // Everything is logged as telemetry events named selftest_*.
 import { telemetry } from './telemetry.js';
 import { runBench } from './agent/bench.js';
@@ -68,12 +68,6 @@ export async function runSelfTest(hooks, say) {
   for (const f of bench.failed.slice(0, 6)) say(`  ✗ ${f}`);
   const avg = (k) => summary.llm.reduce((a, s) => a + (s[k] || 0), 0) / summary.llm.length;
 
-  // 4: one full turn, spoken out loud (typed input, so no mic needed).
-  const t = await hooks.turn('Who are you?');
-  brain.reset();
-  const firstAudio = t.firstAudioAt ? t.firstAudioAt - t.tEnd : null;
-  say(`Full turn: first sound after ${firstAudio ? Math.round(firstAudio) : '–'} ms, ${t.gaps} gaps`);
-
   const result = {
     ms: performance.now() - t0,
     brain: brain.model?.key,
@@ -83,8 +77,6 @@ export async function runSelfTest(hooks, say) {
     llmTokPerSec: hooks.brain.lastStats?.tokPerSec ?? null,
     benchPassed: bench.passed,
     benchTotal: bench.total,
-    turnFirstAudioMs: firstAudio,
-    turnGaps: t.gaps,
   };
   telemetry.log('selftest_summary', result);
   return result;

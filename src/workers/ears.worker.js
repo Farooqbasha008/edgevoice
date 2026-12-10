@@ -18,6 +18,8 @@ const wallNow = () => performance.timeOrigin + performance.now();
 let vad = null;
 let stt = null;
 let earsModel = MODELS.ears[0];
+let lastAudio = null;             // the last utterance, raw, kept for the ears comparison
+const extra = new Map();          // other speech models, loaded only for the comparison
 let vadState = null;
 let srTensor = null;
 
@@ -128,6 +130,7 @@ async function endTurn(silentMs) {
   if (voicedMs < VAD.minSpeechMs) { send({ type: 'speech_discarded', voicedMs }); return; }
 
   const audio = speech.slice(0, len);
+  lastAudio = audio.slice();
   send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs, backlog });
   const { text, ms, level } = await transcribe(audio);
   send({ type: 'transcript', text, sttMs: wallNow() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd, level });
@@ -158,16 +161,34 @@ function condition(audio) {
   return { rmsDb: db(rms), peakDb: db(peak), clipPct: Math.round((clipped / (audio.length || 1)) * 1e4) / 100, gain: Math.round(gain * 100) / 100 };
 }
 
-async function transcribe(audio) {
+async function transcribe(audio, pipe = stt) {
   const t = performance.now();
   const level = condition(audio);
   // Cap generation to stop runaway output (~3 words/s of speech, ~1.5 tokens per word).
   const maxTokens = Math.ceil((audio.length / VAD.sampleRate) * 7) + 8;
-  const out = await stt(audio, { max_new_tokens: maxTokens });
+  const out = await pipe(audio, { max_new_tokens: maxTokens });
   let text = ((Array.isArray(out) ? out[0]?.text : out?.text) || '').trim();
   // Whisper marks non-speech as [BLANK_AUDIO], (music), etc.: treat as nothing heard.
   text = text.replace(/\[[^\]]*\]|\([^)]*\)/g, '').replace(/\s+/g, ' ').trim();
   return { text, ms: performance.now() - t, level };
+}
+
+async function compare(keys) {
+  const out = [];
+  if (!lastAudio) return out;
+  for (const key of keys) {
+    const model = MODELS.ears.find((x) => x.key === key);
+    if (!model || model.key === earsModel.key) continue;
+    let loadMs = 0;
+    if (!extra.has(key)) {
+      const t0 = performance.now();
+      extra.set(key, await pipeline('automatic-speech-recognition', model.id, { dtype: model.dtype, device: 'wasm', progress_callback: progress(`cmp-${key}`) }));
+      loadMs = performance.now() - t0;
+    }
+    const { text, ms } = await transcribe(lastAudio.slice(), extra.get(key));
+    out.push({ key, text, ms, loadMs });
+  }
+  return out;
 }
 
 self.onmessage = (e) => {
@@ -190,6 +211,14 @@ self.onmessage = (e) => {
     const audioMs = (m.audio.length / VAD.sampleRate) * 1000;
     transcribe(m.audio).then(({ text, ms, level }) => send({ type: 'transcribed', id: m.id, text, ms, audioMs, level }))
       .catch((err) => send({ type: 'transcribed', id: m.id, error: String(err?.message || err) }));
+  } else if (m.type === 'compare') {
+    // Ears comparison: run the same recording through the other speech models.
+    compare(m.keys).then((results) => send({ type: 'compared', id: m.id, results }))
+      .catch((err) => send({ type: 'compared', id: m.id, error: String(err?.message || err) }));
+  } else if (m.type === 'compare_done') {
+    // Free the extra models (tens of MB each) as soon as the comparison ends.
+    for (const p of extra.values()) p.dispose?.().catch?.(() => {});
+    extra.clear();
   } else if (m.type === 'config') {
     Object.assign(VAD, m.vad || {});
   }
