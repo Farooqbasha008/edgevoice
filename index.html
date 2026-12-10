@@ -11,7 +11,7 @@
   <main>
     <header>
       <h1>EdgeVoice</h1>
-      <p class="sub">A voice assistant that runs entirely on your device. No server, no GPU, nothing leaves this tab.</p>
+      <p class="sub">A voice assistant that runs entirely on your device. No server, no GPU. Your voice and words stay in this tab; only anonymous speed numbers are sent, to help us improve it.</p>
     </header>
 
     <section class="orb-wrap" aria-live="polite">
@@ -58,7 +58,17 @@
         <div><dt>Prompt cache</dt><dd id="h-cache">–</dd></div>
         <div><dt>Brain load</dt><dd id="h-load">–</dd></div>
         <div class="wide"><dt>Model</dt><dd id="h-model">–</dd></div>
+        <div class="wide"><dt>Self-test</dt><dd id="h-self">–</dd></div>
       </dl>
+    </details>
+
+    <details class="hud diagbox">
+      <summary>Diagnostics · session <span id="sid"></span></summary>
+      <div class="diagbar">
+        <button id="selftest" type="button" disabled>Run self-test</button>
+        <button id="copyreport" type="button">Copy report</button>
+      </div>
+      <div id="diag" class="diag"></div>
     </details>
   </main>
   <script type="module" src="/src/main.js"></script>

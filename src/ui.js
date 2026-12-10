@@ -13,7 +13,16 @@ const progressFiles = {}; // key → {group, loaded, total}
 let plan = {};
 
 export const ui = {
-  init({ brains, onStart, onType, onStop, onBargeIn, onReset }) {
+  init({ brains, sid, debug, onStart, onType, onStop, onBargeIn, onReset, onSelfTest, onCopyReport }) {
+    $('sid').textContent = sid;
+    if (debug) $('sid').textContent += ' · debug';
+    $('selftest').onclick = onSelfTest;
+    $('copyreport').onclick = async () => {
+      const text = onCopyReport();
+      try { await navigator.clipboard.writeText(text); $('copyreport').textContent = 'Copied'; }
+      catch { const blob = new Blob([text], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `edgevoice-${sid}.json`; a.click(); }
+      setTimeout(() => { $('copyreport').textContent = 'Copy report'; }, 1500);
+    };
     const sel = $('brain');
     for (const b of brains) sel.add(new Option(`${b.label} · ${b.approxMB} MB`, b.key));
     $('start').onclick = onStart;
@@ -36,6 +45,21 @@ export const ui = {
     $('start').disabled = on;
     $('brain').disabled = on;
     $('setup').hidden = on;
+  },
+
+  enableSelfTest(on) { $('selftest').disabled = !on; },
+
+  /** One line per telemetry event in the Diagnostics panel. */
+  diag(ev) {
+    const box = $('diag');
+    if (!box) return;
+    const { n, t, type, ...rest } = ev;
+    const line = document.createElement('div');
+    line.className = type === 'error' ? 'd err' : 'd';
+    line.textContent = `${(t / 1000).toFixed(1).padStart(6)}s ${type.padEnd(14)} ${JSON.stringify(rest).slice(0, 400)}`;
+    box.append(line);
+    while (box.childElementCount > 300) box.firstElementChild.remove();
+    box.scrollTop = box.scrollHeight;
   },
 
   enableTyping(on) { $('typein').disabled = !on; $('send').disabled = !on; },
@@ -94,5 +118,9 @@ export const ui = {
     if ('cached' in v && v.cached) set('h-cache', v.cached);
     if ('model' in v) set('h-model', `${v.model} · ${v.brainThreads} thr`);
     if ('brainLoadMs' in v) set('h-load', fmtMs(v.brainLoadMs));
+    if (v.selftest) {
+      const r = v.selftest;
+      set('h-self', `voice ${fmtNum(r.ttsXRealtime, 0)}× RT · ears WER ${r.sttWer == null ? '–' : Math.round(r.sttWer * 100) + '%'} · brain ${fmtNum(r.llmTokPerSec)} tok/s · first sound ${fmtMs(r.turnFirstAudioMs)}`);
+    }
   },
 };

@@ -57,3 +57,7 @@ button.primary { background: var(--accent); color: #06221d; border-color: transp
 .hud dl div.wide { grid-column: 1 / -1; }
 .hud dt { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .4px; }
 .hud dd { margin: 0; font-variant-numeric: tabular-nums; font-size: 16px; }
+
+.diagbar { display: flex; gap: 8px; margin: 10px 0 8px; }
+.diag { font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--dim); max-height: 260px; overflow: auto; white-space: pre; }
+.diag .err { color: var(--err); }

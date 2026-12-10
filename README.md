@@ -7,7 +7,7 @@ A voice assistant that runs entirely in the browser, on the CPU. No server, no G
 | Speech detection | Silero VAD v5 | 2 MB |
 | Speech-to-text | Moonshine tiny, int8 (transformers.js) | ~28 MB |
 | Brain | SmolLM2-135M-Instruct Q4_0 (llama.cpp via wllama) | 92 MB |
-| Voice | Kitten TTS nano 0.8, int8 | 28 MB |
+| Voice | tiny-voca-english, 4.5M params (oddadmix, based on n4ze3m/tiny-voca) | 27 MB |
 
 First visit is about 150 MB. Everything is cached after that, and the brain loads offline.
 
@@ -57,3 +57,18 @@ src/audio/player.js      gapless playback queue, instant stop
 src/main.js              turn state machine and latency timing
 src/ui.js, style.css     interface
 ```
+
+## Telemetry and self-test
+
+Every stage logs structured events (load times, per-turn timeline, per-clause voice timing, VAD cost,
+audio gaps, main-thread stalls, errors). They show in the **Diagnostics** panel and are posted to
+`/api/log`, a tiny Vercel function that writes each event as one `EV {...}` line in the runtime logs.
+Only numbers are sent by default; spoken text is included only with `?debug` in the URL.
+Add `?notelemetry` to turn sending off.
+
+**Self-test:** open the site with `?selftest`, tap Start. It measures, with no human in the loop:
+voice speed (fixed sentences), ears accuracy (the voice's audio transcribed back, word error rate),
+brain speed (fixed prompts), and one full spoken turn. Or press **Run self-test** in Diagnostics.
+
+The voice's phonemizer is the JavaScript port of [dizione](https://github.com/n4ze3m/dizione)
+from [tiny-voca](https://github.com/n4ze3m/tiny-voca) (Apache-2.0), vendored in `src/vendor/dizione`.

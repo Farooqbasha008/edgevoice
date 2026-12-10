@@ -34,6 +34,16 @@ function progress(stage) {
   };
 }
 
+// Per-frame VAD cost and backlog, reported every 10 s. If VAD is slower than 32 ms per
+// frame the queue grows and every turn end is detected late: this catches that.
+const vadStats = { frames: 0, ms: 0, maxMs: 0, maxBacklog: 0 };
+let backlog = 0;
+setInterval(() => {
+  if (!vadStats.frames) return;
+  send({ type: 'stats', kind: 'vad', frames: vadStats.frames, avgMs: vadStats.ms / vadStats.frames, maxMs: vadStats.maxMs, maxBacklog: vadStats.maxBacklog });
+  vadStats.frames = 0; vadStats.ms = 0; vadStats.maxMs = 0; vadStats.maxBacklog = 0;
+}, 10000);
+
 async function load() {
   const t0 = performance.now();
   vad = await AutoModel.from_pretrained(MODELS.vad.id, {
@@ -42,14 +52,18 @@ async function load() {
   resetVadState();
   srTensor = new Tensor('int64', [BigInt(VAD.sampleRate)], []);
   // Warm-up so the first real turn is not slowed by lazy initialisation.
+  const vadMs = performance.now() - t0;
   const p0 = await vadProb(new Float32Array(VAD.frame));
   send({ type: 'vad_ok', silenceProb: p0 });
   resetVadState();
+  const t1 = performance.now();
   stt = await pipeline('automatic-speech-recognition', MODELS.stt.id, {
     dtype: MODELS.stt.dtype, device: 'wasm', progress_callback: progress('stt'),
   });
-  await stt(new Float32Array(VAD.sampleRate / 2), { max_new_tokens: 4 });
-  send({ type: 'ready', ms: performance.now() - t0 });
+  const sttLoadMs = performance.now() - t1;
+  const t2 = performance.now();
+  await stt(new Float32Array(VAD.sampleRate), { max_new_tokens: 4 });
+  send({ type: 'ready', ms: performance.now() - t0, detail: { vadLoadMs: vadMs, sttLoadMs, sttWarmupMs: performance.now() - t2, threads: THREADS.ears } });
 }
 
 function resetVadState() {
@@ -65,7 +79,10 @@ async function vadProb(frame) {
 
 async function onFrame(frame) {
   if (!vad || paused) return;
+  const tv = performance.now();
   const p = await vadProb(frame);
+  const dv = performance.now() - tv;
+  vadStats.frames++; vadStats.ms += dv; vadStats.maxMs = Math.max(vadStats.maxMs, dv);
 
   if (!recording) {
     preRoll.push(frame);
@@ -106,23 +123,38 @@ async function endTurn(silentMs) {
   if (voicedMs < VAD.minSpeechMs) { send({ type: 'speech_discarded', voicedMs }); return; }
 
   const audio = speech.slice(0, len);
-  send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs });
+  send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs, backlog });
+  const { text, ms } = await transcribe(audio);
+  send({ type: 'transcript', text, sttMs: performance.now() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd });
+}
+
+async function transcribe(audio) {
+  const t = performance.now();
   // Moonshine produces about 6 tokens per second of speech; cap generation to stop runaway output.
-  const maxTokens = Math.ceil((len / VAD.sampleRate) * 6.5) + 6;
+  const maxTokens = Math.ceil((audio.length / VAD.sampleRate) * 6.5) + 6;
   const out = await stt(audio, { max_new_tokens: maxTokens });
-  const text = (Array.isArray(out) ? out[0]?.text : out?.text || '').trim();
-  send({ type: 'transcript', text, sttMs: performance.now() - tEnd, tEnd });
+  const text = ((Array.isArray(out) ? out[0]?.text : out?.text) || '').trim();
+  return { text, ms: performance.now() - t };
 }
 
 self.onmessage = (e) => {
   const m = e.data;
   if (m.type === 'init') {
-    m.port.onmessage = (ev) => { const f = ev.data; queue = queue.then(() => onFrame(f)).catch((err) => send({ type: 'error', message: String(err?.message || err) })); };
+    m.port.onmessage = (ev) => {
+      const f = ev.data;
+      backlog++;
+      vadStats.maxBacklog = Math.max(vadStats.maxBacklog, backlog);
+      queue = queue.then(() => onFrame(f)).catch((err) => send({ type: 'error', message: String(err?.message || err) })).finally(() => { backlog--; });
+    };
     load().catch((err) => send({ type: 'error', stage: 'load', message: String(err?.message || err) }));
   } else if (m.type === 'pause') {
     paused = true; recording = false; speechLen = 0; preRoll.length = 0; resetVadState();
   } else if (m.type === 'resume') {
     paused = false;
+  } else if (m.type === 'transcribe') {
+    // Self-test: transcribe a given 16 kHz clip directly (no microphone).
+    transcribe(m.audio).then(({ text, ms }) => send({ type: 'transcribed', id: m.id, text, ms, audioMs: (m.audio.length / VAD.sampleRate) * 1000 }))
+      .catch((err) => send({ type: 'transcribed', id: m.id, error: String(err?.message || err) }));
   } else if (m.type === 'config') {
     Object.assign(VAD, m.vad || {});
   }

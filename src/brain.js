@@ -85,6 +85,7 @@ export class Brain {
       promptTokPerSec: timings?.prompt_per_second ?? null,
       cachedTokens: timings?.cache_n ?? null,
       promptTokens: timings?.prompt_n ?? null,
+      predictedTokens: timings?.predicted_n ?? null,
     };
     return { text: clean, stats: this.lastStats, aborted: !!signal?.aborted };
   }

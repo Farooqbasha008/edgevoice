@@ -1,36 +1,57 @@
 // Orchestrator: wires ears → brain → voice and keeps the turn state machine.
 // States: off → loading → listening → hearing → thinking → speaking → listening …
+// Every stage reports to telemetry, so a slow or broken turn can be traced to its cause.
 import { Brain } from './brain.js';
 import { Player } from './audio/player.js';
 import { ClauseSplitter, fastPath } from './text.js';
-import { MODELS, THREADS, VOICE } from './config.js';
+import { BRAIN, MODELS, THREADS, VAD, VOICE } from './config.js';
 import { ui } from './ui.js';
+import { DEBUG, probeDevice, startWatchers, telemetry } from './telemetry.js';
+import { runSelfTest } from './selftest.js';
 
-const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0 };
+const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSince: performance.now() };
 let ctx, player, ears, voice, brain, micStream;
 let turn = null; // per-turn bookkeeping
+const pending = new Map(); // self-test request id → resolver
 
-function setState(s) { S.state = s; ui.state(s); }
+function setState(s) {
+  const now = performance.now();
+  if (s !== S.state) telemetry.log('state', { from: S.state, to: s, afterMs: now - S.stateSince });
+  S.state = s;
+  S.stateSince = now;
+  ui.state(s);
+}
 
 // ---------- loading ----------
 
 async function start() {
   ui.lockStart(true);
   setState('loading');
-  ui.log('sys', `Cores: ${navigator.hardwareConcurrency || '?'} · threads → brain ${THREADS.brain}, ears ${THREADS.ears}, voice ${THREADS.voice} · isolated: ${self.crossOriginIsolated}`);
+  const device = probeDevice();
+  telemetry.log('session', {
+    device, threads: THREADS, url: location.pathname + location.search,
+    models: { stt: MODELS.stt.id, tts: MODELS.tts.repo, brain: ui.selectedBrain() },
+    vad: VAD, brainCfg: { ctx: BRAIN.ctx, maxReplyTokens: BRAIN.maxReplyTokens, keepTurns: BRAIN.keepTurns },
+  });
+  ui.log('sys', `Cores: ${device.cores || '?'} · threads → brain ${THREADS.brain}, ears ${THREADS.ears}, voice ${THREADS.voice} · isolated: ${device.isolated}`);
 
   // The AudioContext must be created inside the click handler (autoplay rules, iOS).
   ctx = new AudioContext({ latencyHint: 'interactive' });
   await ctx.resume();
+  telemetry.log('audio', { sampleRate: ctx.sampleRate, baseLatencyMs: (ctx.baseLatency || 0) * 1000, outputLatencyMs: (ctx.outputLatency || 0) * 1000 });
   player = new Player(ctx);
   player.onFirstAudio = (at) => { if (turn && !turn.firstAudioAt) { turn.firstAudioAt = at; reportTurn(); } };
   player.onIdle = () => maybeFinishTurn();
+  player.onGap = (ms) => { if (turn) { turn.gaps++; turn.gapMs += ms; } telemetry.log('audio_gap', { turn: turn?.id, ms }); };
 
   try {
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     });
+    const st = micStream.getAudioTracks()[0]?.getSettings?.() || {};
+    telemetry.log('mic', { ok: true, sampleRate: st.sampleRate, echoCancellation: st.echoCancellation, noiseSuppression: st.noiseSuppression });
   } catch (err) {
+    telemetry.log('mic', { ok: false, error: err.name });
     ui.log('err', `Microphone blocked (${err.name}). You can still type below.`);
   }
 
@@ -39,14 +60,26 @@ async function start() {
   ui.progressPlan({ ears: MODELS.vad.approxMB + MODELS.stt.approxMB, brain: brainInfo.approxMB, voice: MODELS.tts.approxMB });
 
   const t0 = performance.now();
-  const results = await Promise.allSettled([loadEars(), loadVoice(), loadBrain(brainKey)]);
+  const timed = (name, p) => {
+    const ts = performance.now();
+    return p.then(
+      (v) => { telemetry.log('load', { part: name, ok: true, ms: performance.now() - ts, ...(v || {}) }); return v; },
+      (e) => { telemetry.log('load', { part: name, ok: false, ms: performance.now() - ts, error: String(e?.message || e).slice(0, 300) }); throw e; },
+    );
+  };
+  const results = await Promise.allSettled([timed('ears', loadEars()), timed('voice', loadVoice()), timed('brain', loadBrain(brainKey))]);
   results.forEach((r, i) => { if (r.status === 'rejected') ui.log('err', `${['Ears', 'Voice', 'Brain'][i]} failed: ${r.reason?.message || r.reason}`); });
   if (results[2].status === 'rejected') { setState('off'); ui.lockStart(false); return; }
+  S.earsReady = results[0].status === 'fulfilled';
   if (results[1].status === 'rejected') { S.nativeVoice = true; ui.log('sys', 'Using the browser’s built-in voice instead.'); }
-  ui.log('sys', `Ready in ${((performance.now() - t0) / 1000).toFixed(1)} s. ${micStream && results[0].status === 'fulfilled' ? 'Just start talking.' : 'Type a message below.'}`);
+  const readyMs = performance.now() - t0;
+  telemetry.log('ready', { ms: readyMs, ears: results[0].status === 'fulfilled', voice: !S.nativeVoice, mic: !!micStream });
+  ui.log('sys', `Ready in ${(readyMs / 1000).toFixed(1)} s. ${micStream && results[0].status === 'fulfilled' ? 'Just start talking.' : 'Type a message below.'}`);
   ui.enableTyping(true);
+  ui.enableSelfTest(true);
   setState('listening');
   if (micStream && results[0].status === 'fulfilled') await startMic();
+  if (new URLSearchParams(location.search).has('selftest')) selfTest();
 }
 
 function loadEars() {
@@ -55,7 +88,7 @@ function loadEars() {
     ears.onmessage = (e) => {
       const m = e.data;
       if (m.type === 'progress') ui.progress(`ears:${m.stage}:${m.file}`, 'ears', m.loaded, m.total);
-      else if (m.type === 'ready') { ui.progressDone('ears'); ui.hud({ earsLoadMs: m.ms }); resolve(); }
+      else if (m.type === 'ready') { ui.progressDone('ears'); resolve(m.detail); }
       else if (m.type === 'error' && m.stage === 'load') reject(new Error(m.message));
       else onEars(m);
     };
@@ -72,7 +105,7 @@ function loadVoice() {
     voice.onmessage = (e) => {
       const m = e.data;
       if (m.type === 'progress') ui.progress('voice', 'voice', m.loaded, m.total);
-      else if (m.type === 'ready') { ui.progressDone('voice'); ui.hud({ voiceLoadMs: m.ms }); resolve(); }
+      else if (m.type === 'ready') { ui.progressDone('voice'); resolve(m.detail); }
       else if (m.type === 'error' && m.stage === 'load') reject(new Error(m.message));
       else onVoice(m);
     };
@@ -86,6 +119,7 @@ async function loadBrain(key) {
   const info = await brain.load(key, (loaded, total) => ui.progress('brain', 'brain', loaded, total));
   ui.progressDone('brain');
   ui.hud({ brainLoadMs: info.ms, brainThreads: info.threads, model: info.model });
+  return info;
 }
 
 async function startMic() {
@@ -100,71 +134,90 @@ async function startMic() {
 
 function onEars(m) {
   if (m.type === 'speech_start') {
+    telemetry.log('vad', { event: 'start', inState: S.state });
     if (S.state === 'speaking' || S.state === 'thinking') {
       if (S.bargeIn) interrupt('you started talking');
       else return;
     }
     setState('hearing');
   } else if (m.type === 'speech_discarded') {
+    telemetry.log('vad', { event: 'discarded', voicedMs: m.voicedMs });
     if (S.state === 'hearing') setState('listening');
   } else if (m.type === 'speech_end') {
+    telemetry.log('vad', { event: 'end', audioMs: m.audioMs, silenceWaitMs: m.silenceWaitMs, backlog: m.backlog });
     if (!S.bargeIn) ears.postMessage({ type: 'pause' }); // half-duplex: deaf while answering
     setState('thinking');
   } else if (m.type === 'transcript') {
+    telemetry.log('stt', { ms: m.sttMs, runMs: m.sttRunMs, audioMs: m.audioMs, rtf: m.sttRunMs / Math.max(m.audioMs, 1), chars: m.text.length, text: telemetry.text(m.text) });
     if (!m.text || !/[a-z0-9]/i.test(m.text)) { resumeListening(); return; }
-    runTurn(m.text, { tEnd: m.tEnd, sttMs: m.sttMs });
+    runTurn(m.text, { tEnd: m.tEnd, sttMs: m.sttMs, audioMs: m.audioMs });
+  } else if (m.type === 'transcribed') {
+    pending.get(`stt:${m.id}`)?.(m);
+  } else if (m.type === 'stats') {
+    telemetry.log('vad_stats', m);
   } else if (m.type === 'vad_ok') {
-    console.info(`[ears] VAD running, silence prob ${m.silenceProb.toFixed(3)}`);
+    telemetry.log('vad', { event: 'warm', silenceProb: m.silenceProb });
   } else if (m.type === 'error') {
+    telemetry.log('error', { where: 'ears', message: m.message });
     ui.log('err', `Ears: ${m.message}`);
   }
 }
 
 // ---------- a turn ----------
 
-async function runTurn(userText, { tEnd = performance.now(), sttMs = null } = {}) {
+async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audioMs = null, source = 'voice' } = {}) {
   if (turn) interrupt('new turn');
   const id = ++S.turn;
-  turn = { id, tEnd, sttMs, sent: 0, got: 0, llmDone: false, firstAudioAt: null, abort: new AbortController(), firstTokenMs: null };
+  turn = {
+    id, tEnd, sttMs, speechMs: audioMs, source, sent: 0, got: 0, llmDone: false, firstAudioAt: null, firstClauseAt: null,
+    abort: new AbortController(), firstTokenMs: null, clauses: [], gaps: 0, gapMs: 0, synthMs: 0, audioMs: 0,
+  };
   ui.log('user', userText);
   setState('thinking');
   player.beginTurn();
   const bubble = ui.log('agent', '');
+  const t = turn;
 
   const say = (clause) => {
+    if (t.firstClauseAt === null) t.firstClauseAt = performance.now() - t.tEnd;
     if (S.nativeVoice) return speakNative(clause, id);
-    turn.sent++;
-    voice.postMessage({ type: 'speak', text: clause, id: turn.sent, turn: id });
+    t.sent++;
+    voice.postMessage({ type: 'speak', text: clause, id: t.sent, turn: id });
   };
 
   const instant = fastPath(userText);
   if (instant) {
     bubble.textContent = instant;
-    turn.firstTokenMs = 0;
+    t.firstTokenMs = 0;
+    t.fastPath = true;
     say(instant);
-    turn.llmDone = true;
+    t.llmDone = true;
+    t.replyChars = instant.length;
     reportTurn();
-    return;
+    return id;
   }
 
   const splitter = new ClauseSplitter(say);
   const { text, stats, aborted } = await brain.reply(userText, {
-    signal: turn.abort.signal,
+    signal: t.abort.signal,
     onText: (d) => {
       if (turn?.id !== id) return;
-      if (turn.firstTokenMs === null) turn.firstTokenMs = performance.now() - turn.tEnd;
+      if (t.firstTokenMs === null) t.firstTokenMs = performance.now() - t.tEnd;
       bubble.textContent += d;
       ui.scroll();
       splitter.push(d);
     },
   });
-  if (turn?.id !== id) return;
+  t.llm = stats;
+  t.replyChars = text.length;
+  t.replyText = text;
+  if (turn?.id !== id) { finishTurnLog(t, 'interrupted'); return id; }
   if (!aborted) splitter.flush();
   bubble.textContent = text || (aborted ? '…' : '(no reply)');
-  turn.llmDone = true;
-  turn.llm = stats;
+  t.llmDone = true;
   reportTurn();
   maybeFinishTurn();
+  return id;
 }
 
 function onVoice(m) {
@@ -172,10 +225,16 @@ function onVoice(m) {
     if (!turn || m.turn !== turn.id) return;
     turn.got++;
     if (S.state !== 'speaking') setState('speaking');
-    turn.synthMs = (turn.synthMs || 0) + m.synthMs;
-    turn.audioMs = (turn.audioMs || 0) + (m.pcm.length / m.sampleRate) * 1000;
+    const s = m.stats;
+    turn.synthMs += s.phonemizeMs + s.inferMs;
+    turn.audioMs += s.audioMs;
+    turn.clauses.push({ chars: s.chars, phonemes: s.phonemes, waitMs: s.waitedMs, g2pMs: s.phonemizeMs, inferMs: s.inferMs, audioMs: s.audioMs, readyAt: performance.now() - turn.tEnd });
+    if (s.unknown?.length) telemetry.log('tts_unknown', { turn: turn.id, symbols: s.unknown.slice(0, 10) });
     player.enqueue(m.pcm, m.sampleRate);
+  } else if (m.type === 'warning') {
+    telemetry.log('warning', { where: m.where, message: m.message });
   } else if (m.type === 'error') {
+    telemetry.log('error', { where: 'voice', stage: m.stage, message: m.message, turn: m.turn });
     ui.log('err', `Voice: ${m.message}`);
     if (turn) { turn.got++; maybeFinishTurn(); }
   }
@@ -195,8 +254,24 @@ function maybeFinishTurn(native = false) {
   if (!turn || !turn.llmDone || turn.got < turn.sent) return;
   if (!native && player.playing) return;
   if (native && speechSynthesis.speaking) return;
+  const t = turn;
   turn = null;
+  finishTurnLog(t, 'done');
+  pending.get(`turn:${t.id}`)?.(t);
   resumeListening();
+}
+
+/** One line per turn with the full timeline, all relative to the moment the user stopped. */
+function finishTurnLog(t, outcome) {
+  telemetry.log('turn', {
+    id: t.id, outcome, source: t.source, fastPath: !!t.fastPath,
+    speechMs: t.speechMs, sttMs: t.sttMs,
+    firstTokenMs: t.firstTokenMs, firstClauseMs: t.firstClauseAt, firstAudioMs: t.firstAudioAt ? t.firstAudioAt - t.tEnd : null,
+    endMs: performance.now() - t.tEnd,
+    llm: t.llm, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
+    tts: { clauses: t.clauses.length, synthMs: t.synthMs, audioMs: t.audioMs, rtf: t.audioMs ? t.synthMs / t.audioMs : null },
+    clauses: t.clauses, gaps: t.gaps, gapMs: t.gapMs, nativeVoice: S.nativeVoice,
+  });
 }
 
 function resumeListening() {
@@ -210,12 +285,15 @@ function resumeListening() {
 
 function interrupt(reason) {
   if (!turn) return;
-  turn.abort.abort();
+  const t = turn;
+  t.abort.abort();
   voice?.postMessage({ type: 'cancel' });
   player?.stop();
   if ('speechSynthesis' in self) speechSynthesis.cancel();
   ui.log('sys', `Stopped (${reason}).`);
+  telemetry.log('interrupt', { turn: t.id, reason, inState: S.state });
   turn = null;
+  if (t.llmDone) finishTurnLog(t, 'interrupted');
 }
 
 function reportTurn() {
@@ -232,16 +310,77 @@ function reportTurn() {
   });
 }
 
+// ---------- self-test hooks ----------
+
+const hooks = {
+  /** Synthesize text without playing it; resolves with { pcm, sampleRate, stats }. */
+  synth(text) {
+    return new Promise((resolve) => {
+      const id = `t${Math.random().toString(36).slice(2, 8)}`;
+      const prev = voice.onmessage;
+      voice.onmessage = (e) => {
+        const m = e.data;
+        if ((m.type === 'audio' || m.type === 'error') && m.turn === id) { voice.onmessage = prev; resolve(m); }
+        else prev(e);
+      };
+      voice.postMessage({ type: 'speak', text, id: 0, turn: id });
+    });
+  },
+  transcribe(audio16k) {
+    return new Promise((resolve) => {
+      const id = Math.random().toString(36).slice(2, 8);
+      pending.set(`stt:${id}`, (m) => { pending.delete(`stt:${id}`); resolve(m); });
+      ears.postMessage({ type: 'transcribe', id, audio: audio16k }, [audio16k.buffer]);
+    });
+  },
+  /** Run a full typed turn and resolve when it has finished speaking. */
+  turn(text) {
+    return new Promise((resolve) => {
+      const id = S.turn + 1;
+      pending.set(`turn:${id}`, (t) => { pending.delete(`turn:${id}`); resolve(t); });
+      runTurn(text, { source: 'selftest' });
+    });
+  },
+  get brain() { return brain; },
+  get hasEars() { return !!S.earsReady; },
+  get nativeVoice() { return S.nativeVoice; },
+};
+
+async function selfTest() {
+  if (S.state !== 'listening') return;
+  ears?.postMessage({ type: 'pause' });
+  ui.enableSelfTest(false);
+  ui.log('sys', 'Self-test running… (about a minute). Results go to the Diagnostics panel and the log.');
+  try {
+    const summary = await runSelfTest(hooks, (line) => ui.log('sys', line));
+    ui.log('sys', `Self-test done. Session ${telemetry.sid}.`);
+    ui.hud({ selftest: summary });
+  } catch (err) {
+    telemetry.log('error', { where: 'selftest', message: String(err?.message || err), stack: String(err?.stack || '').slice(0, 500) });
+    ui.log('err', `Self-test failed: ${err?.message || err}`);
+  }
+  telemetry.flush();
+  ui.enableSelfTest(true);
+  resumeListening();
+}
+
 // ---------- wiring ----------
 
+startWatchers();
 ui.init({
   brains: MODELS.brains,
+  sid: telemetry.sid,
+  debug: DEBUG,
   onStart: start,
-  onType: (text) => { if (S.state !== 'off' && S.state !== 'loading') runTurn(text); },
+  onType: (text) => { if (S.state !== 'off' && S.state !== 'loading') runTurn(text, { source: 'typed' }); },
   onStop: () => { interrupt('stop button'); resumeListening(); },
-  onBargeIn: (on) => { S.bargeIn = on; ears?.postMessage({ type: on ? 'resume' : (turn ? 'pause' : 'resume') }); },
+  onBargeIn: (on) => { S.bargeIn = on; telemetry.log('setting', { bargeIn: on }); ears?.postMessage({ type: on ? 'resume' : (turn ? 'pause' : 'resume') }); },
   onReset: () => { brain?.reset(); ui.log('sys', 'Conversation cleared.'); },
+  onSelfTest: selfTest,
+  onCopyReport: () => telemetry.report(),
 });
+telemetry.onEvent((ev) => ui.diag(ev));
+telemetry.log('page', { build: telemetry.build, device: probeDevice() });
 
 // Expose for debugging and headless tests.
-self.edgevoice = { S, runTurn, get brain() { return brain; } };
+self.edgevoice = { S, runTurn, hooks, telemetry, get brain() { return brain; } };

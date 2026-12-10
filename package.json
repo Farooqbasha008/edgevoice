@@ -14,7 +14,7 @@
   "dependencies": {
     "@huggingface/transformers": "^4.3.2",
     "@wllama/wllama": "^4.0.0",
-    "kitten-tts-js": "^0.1.2"
+    "onnxruntime-web": "1.31.0-dev.20260914-8d85527a0"
   },
   "overrides": {
     "onnxruntime-web": "1.31.0-dev.20260914-8d85527a0"

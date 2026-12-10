@@ -26,6 +26,10 @@ export class Player {
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.gain);
+    // Underrun: the previous clause already finished before this one arrived (an audible gap).
+    if (this._firstSent && this.endsAt > 0 && this.ctx.currentTime > this.endsAt) {
+      this.onGap?.((this.ctx.currentTime - this.endsAt) * 1000);
+    }
     const startAt = Math.max(this.ctx.currentTime + 0.02, this.endsAt);
     src.start(startAt);
     this.endsAt = startAt + buf.duration;

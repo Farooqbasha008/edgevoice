@@ -1,5 +1,4 @@
 import { defineConfig } from 'vite';
-import { fileURLToPath } from 'node:url';
 
 // Cross-origin isolation unlocks SharedArrayBuffer, which multi-threaded WebAssembly needs.
 const isolation = {
@@ -20,14 +19,10 @@ const dropUnusedOrt = {
 
 export default defineConfig({
   plugins: [dropUnusedOrt],
+  // Build id in every telemetry event, so logs can be matched to the exact deployed commit.
+  define: { __BUILD__: JSON.stringify((process.env.VERCEL_GIT_COMMIT_SHA || 'local').slice(0, 7)) },
   server: { headers: isolation },
   preview: { headers: isolation },
-  resolve: {
-    alias: {
-      // kitten-tts-js tries the Node runtime first; in the browser that import must fail fast.
-      'onnxruntime-node': fileURLToPath(new URL('./src/shims/no-node-runtime.js', import.meta.url)),
-    },
-  },
   optimizeDeps: {
     // These packages manage their own workers and WebAssembly files.
     exclude: ['@wllama/wllama', '@huggingface/transformers', 'onnxruntime-web'],

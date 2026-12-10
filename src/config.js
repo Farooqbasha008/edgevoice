@@ -22,8 +22,9 @@ export const RUNTIME = {
 export const MODELS = {
   vad: { id: 'onnx-community/silero-vad', approxMB: 2 },
   stt: { id: 'onnx-community/moonshine-tiny-ONNX', dtype: 'q8', approxMB: 28 },
-  // int8 build: 24 MB instead of 57 MB fp32, and integer kernels are faster on CPU.
-  tts: { id: 'KittenML/kitten-tts-nano-0.8-int8', voice: 'Leo', approxMB: 28 },
+  // tiny-voca-english: 4.5M params, source-filter synthesizer (no neural vocoder), ~300x real time.
+  // Voice 0 = a000, the "assistant" female voice (best UTMOS 4.55). 1 = am6, assistant male.
+  tts: { repo: 'oddadmix/tiny-voca-english', model: 'onnx/model.onnx', voice: 0, speed: 1.0, approxMB: 27 },
   // Smallest first. The first entry is the default brain.
   brains: [
     { key: 'smol135', label: 'SmolLM2 135M (fastest)', repo: 'bartowski/SmolLM2-135M-Instruct-GGUF', file: 'SmolLM2-135M-Instruct-Q4_0.gguf', approxMB: 92 },
