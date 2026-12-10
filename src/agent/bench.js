@@ -26,6 +26,8 @@ export const CASES = [
   { q: 'Remember that my favourite colour is blue.', tool: 'remember', args: (a) => /blue/i.test(a.fact || '') },
   { q: 'What do you remember about me?', tool: 'recall' },
   { q: "What's my name?", notes: ["The user's name is Sam"], say: { has: /sam/i }, orTool: 'recall' },
+  { q: 'I need information on the moon.', say: { has: /moon|earth|satellite|orbit|crater/i, not: /access|real-time|can'?t provide|database/i } },
+  { q: "What's the weather like today?", say: { has: /can'?t|cannot|unable|don'?t|not able|live/i } },
   { q: 'Tell me about Albert Einstein.', say: { has: /physic|relativ|scien/i } },
   { q: 'Thank you!', say: {} },
 ];
@@ -51,6 +53,7 @@ function check(c, out) {
     if (!text) fails.push('empty');
     if (BANNED.test(text)) fails.push('off-persona');
     if (c.say.has && !c.say.has.test(text)) fails.push(`missing ${c.say.has}`);
+    if (c.say.not && c.say.not.test(text)) fails.push('refused a knowledge question');
     if (sentences(text) > 2) fails.push('too long');
   }
   return fails;

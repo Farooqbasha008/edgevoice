@@ -11,6 +11,7 @@ import { runSelfTest, wer } from './selftest.js';
 import { toolByName } from './agent/tools.js';
 import { memory } from './agent/memory.js';
 import { think } from './agent/harness.js';
+import { collapseRepeats, looksUnfinished, needsClarify } from './agent/utterance.js';
 import { requestPersistence, storageReport } from './storage.js';
 
 const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSince: performance.now() };
@@ -155,6 +156,7 @@ function onEars(m) {
   if (m.type === 'speech_start') {
     S.lastActivity = performance.now();
     if (S.selftest?.background) stopSelfTest('user started talking');
+    if (S.pendingSpeech) clearTimeout(S.pendingSpeech.timer); // they're finishing the sentence
     telemetry.log('vad', { event: 'start', inState: S.state });
     if (S.state === 'speaking' || S.state === 'thinking') {
       if (S.bargeIn) interrupt('you started talking');
@@ -163,6 +165,7 @@ function onEars(m) {
     setState('hearing');
   } else if (m.type === 'speech_discarded') {
     telemetry.log('vad', { event: 'discarded', voicedMs: m.voicedMs, speechMs: m.speechMs, rmsDb: m.rmsDb, reason: m.reason });
+    if (S.pendingSpeech) S.pendingSpeech.timer = setTimeout(commitPending, 600);
     if (S.state === 'hearing') setState('listening');
   } else if (m.type === 'speech_end') {
     telemetry.log('vad', { event: 'end', audioMs: m.audioMs, silenceWaitMs: m.silenceWaitMs, backlog: m.backlog });
@@ -180,7 +183,7 @@ function onEars(m) {
       resumeListening();
       return;
     }
-    runTurn(m.text, { tEnd: fromWall(m.tEnd), sttMs: m.sttMs, audioMs: m.audioMs });
+    onHeard(m);
   } else if (m.type === 'compared') {
     pending.get(`cmp:${m.id}`)?.(m);
   } else if (m.type === 'transcribed') {
@@ -359,6 +362,49 @@ function finishTurnLog(t, outcome) {
     tts: { clauses: t.clauses.length, synthMs: t.synthMs, audioMs: t.audioMs, rtf: t.audioMs ? t.synthMs / t.audioMs : null },
     clauses: t.clauses, gaps: t.gaps, gapMs: t.gapMs, nativeVoice: S.nativeVoice,
   });
+}
+
+// ---------- input stage: what was heard, before the brain sees it ----------
+
+const HOLD_MS = 1600;   // how long to wait for the rest of an unfinished sentence
+const MAX_HOLDS = 2;    // never wait more than twice in a row
+
+/** A transcript arrived: clean it, wait for the rest if it was cut off, or ask again if it's noise. */
+function onHeard(m) {
+  const fixed = collapseRepeats(m.text);
+  if (fixed.dropped) telemetry.log('stt_loop', { dropped: fixed.dropped });
+  const p = S.pendingSpeech;
+  if (p) clearTimeout(p.timer);
+  const text = p ? `${p.text} ${fixed.text}`.trim() : fixed.text;
+  const holds = p ? p.holds : 0;
+  const info = { tEnd: fromWall(m.tEnd), sttMs: m.sttMs, audioMs: (p?.audioMs || 0) + m.audioMs, level: m.level };
+  S.pendingSpeech = null;
+
+  // Cut off mid-sentence at a pause ("What are the"): keep listening and join the next part.
+  if (looksUnfinished(text) && holds < MAX_HOLDS) {
+    telemetry.log('hold', { holds: holds + 1, text: telemetry.text(text) });
+    ui.log('sys', `… ${text}`);
+    S.pendingSpeech = { text, holds: holds + 1, audioMs: info.audioMs, info, timer: setTimeout(commitPending, HOLD_MS) };
+    setState('listening');
+    resumeListening();
+    return;
+  }
+  if (needsClarify(text, m.level)) {
+    telemetry.log('clarify', { rmsDb: m.level?.rmsDb, text: telemetry.text(text) });
+    ui.log('user', text);
+    runTurn(text, { ...info, scripted: "Sorry, I didn't catch that. Could you say it again?" });
+    return;
+  }
+  runTurn(text, info);
+}
+
+/** The pause after an unfinished sentence lasted: answer what we have. */
+function commitPending() {
+  const p = S.pendingSpeech;
+  if (!p || turn) return;
+  S.pendingSpeech = null;
+  telemetry.log('hold', { committed: true, holds: p.holds });
+  runTurn(p.text, p.info);
 }
 
 /**
@@ -606,4 +652,4 @@ telemetry.onEvent((ev) => ui.diag(ev));
 telemetry.log('page', { build: telemetry.build, device: probeDevice() });
 
 // Expose for debugging and headless tests.
-self.edgevoice = { S, runTurn, hooks, telemetry, get brain() { return brain; } };
+self.edgevoice = { S, runTurn, onHeard, hooks, telemetry, get brain() { return brain; } };

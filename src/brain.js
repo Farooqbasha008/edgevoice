@@ -176,7 +176,7 @@ export class Brain {
    * ("[get_time()]") is buffered, never spoken, and generation stops as soon as the call is
    * complete; it is returned as toolCall for the harness to run.
    */
-  async reply(userText, { onText, signal, record = true, notes = [], allowTools = true } = {}) {
+  async reply(userText, { onText, signal, record = true, notes = [], allowTools = true, temperature = BRAIN.temperature } = {}) {
     const t0 = performance.now();
     const stopper = new AbortController();
     const onOuterAbort = () => stopper.abort();
@@ -192,31 +192,40 @@ export class Brain {
     let mode = null; // null = undecided, 'text', 'tool'
     let toolCall = null;
 
+    // Text reaches the voice only once it can't be a repeat. While the sentence being written
+    // still matches the start of one Nova already said (last reply, or earlier in this one), it
+    // is held back; if it completes as a repeat it is dropped unspoken. Before this, the check ran
+    // only on finished sentences, after their first clause had already been spoken.
+    let spoken = 0; // characters of `text` already passed to onText
+    const prior = [...seen];
+    const release = (upTo) => { if (upTo > spoken) { onText?.(text.slice(spoken, upTo)); spoken = upTo; } };
     const accept = (delta) => {
       const next = text + delta;
       const complete = sentences(next, true);
-      // Repeated sentence: cut the reply just before it.
       for (let i = 0; i < complete.length; i++) {
         const key = norm(complete[i]);
         if (key.length > 8 && (seen.has(key) || complete.slice(0, i).map(norm).includes(key))) {
-          const keep = complete.slice(0, i).join(' ');
-          if (keep.length > text.length) onText?.(keep.slice(text.length));
-          text = keep;
+          text = complete.slice(0, i).join(' ');
+          release(text.length);
           stopReason = 'repeat';
           return false;
         }
       }
       text = next;
-      onText?.(delta);
-      if (complete.length >= BRAIN.maxSentences) { stopReason = 'sentences'; return false; }
+      const doneLen = completeLength(text);
+      const tail = norm(text.slice(doneLen));
+      const earlier = complete.map(norm);
+      const mightRepeat = tail.length > 0 && (prior.some((k) => k.startsWith(tail)) || earlier.some((k) => k.startsWith(tail)));
+      release(mightRepeat ? doneLen : text.length);
+      if (complete.length >= BRAIN.maxSentences) { release(text.length); stopReason = 'sentences'; return false; }
       return true;
     };
 
     try {
       await this.llm.createChatCompletion({
         messages: this._messages(userText, this.history, notes),
-        temperature: BRAIN.temperature,
-        temp: BRAIN.temperature,
+        temperature,
+        temp: temperature,
         ...BRAIN.sampling,
         max_tokens: BRAIN.maxReplyTokens,
         cache_prompt: true,
@@ -259,6 +268,7 @@ export class Brain {
     }
     const aborted = !!signal?.aborted;
     if (aborted) stopReason = 'interrupted';
+    if (mode === 'text' && !aborted && stopReason !== 'repeat') release(text.length);
     // A reply that looked like a call but never completed one: say it plainly instead.
     if (mode === 'tool' && !toolCall && !aborted) {
       toolCall = { error: 'incomplete call', raw };
@@ -290,6 +300,14 @@ function sentences(text, completeOnly = false) {
   const out = parts.map((p) => p.trim()).filter(Boolean);
   if (completeOnly && out.length && !/[.!?]["')\]]*$/.test(out[out.length - 1])) out.pop();
   return out;
+}
+/** Length of the leading run of finished sentences in text. */
+function completeLength(text) {
+  let end = 0;
+  const re = /[.!?]+["')\]]*(?=\s|$)/g;
+  let m;
+  while ((m = re.exec(text))) end = m.index + m[0].length;
+  return end;
 }
 const norm = (s) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
 

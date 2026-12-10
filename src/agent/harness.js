@@ -25,5 +25,17 @@ export async function think(brain, userText, { notes = [], onText, signal, recor
       call = out.toolCall; // always null when tools are blocked
     }
   }
+  // Everything it started to say was a repeat of what it said before, so nothing was spoken:
+  // try once more with more variety, then fall back to asking, never silence.
+  if (!call && !out.aborted && !out.text && out.stats?.stopReason === 'repeat') {
+    fix = 'repeat retry';
+    out = await brain.reply(userText, { onText, signal, record, notes, allowTools: false, temperature: 0.8 });
+    if (!out.text && !out.aborted) {
+      const text = 'Sorry, could you put that another way?';
+      onText?.(text);
+      out = { ...out, text };
+      fix = 'repeat fallback';
+    }
+  }
   return { ...out, toolCall: call, gate: { allowed, fix, ms: performance.now() - t0 } };
 }
