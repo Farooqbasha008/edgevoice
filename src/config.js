@@ -48,8 +48,11 @@ export const VAD = {
 
 export const BRAIN = {
   ctx: 2048,
-  maxReplyTokens: 72,
-  temperature: 0.4,
+  maxReplyTokens: 60,
+  maxSentences: 2,        // hard stop: a spoken reply is at most two sentences
+  temperature: 0.5,
+  // Anti-looping. Tiny models fall into repeating the same clause; penalise recent tokens.
+  sampling: { top_k: 40, top_p: 0.9, min_p: 0.05, penalty_repeat: 1.15, penalty_last_n: 128, penalty_freq: 0.2, penalty_present: 0.1 },
   keepTurns: 6, // user+assistant pairs kept in context
   persona:
     'You are Nova, a friendly voice assistant that runs entirely on this computer. ' +

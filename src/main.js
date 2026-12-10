@@ -13,6 +13,7 @@ const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSinc
 let ctx, player, ears, voice, brain, micStream;
 let turn = null; // per-turn bookkeeping
 const pending = new Map(); // self-test request id → resolver
+const fromWall = (wall) => wall - performance.timeOrigin; // worker wall-clock ms → page performance.now()
 
 function setState(s) {
   const now = performance.now();
@@ -150,7 +151,7 @@ function onEars(m) {
   } else if (m.type === 'transcript') {
     telemetry.log('stt', { ms: m.sttMs, runMs: m.sttRunMs, audioMs: m.audioMs, rtf: m.sttRunMs / Math.max(m.audioMs, 1), chars: m.text.length, text: telemetry.text(m.text) });
     if (!m.text || !/[a-z0-9]/i.test(m.text)) { resumeListening(); return; }
-    runTurn(m.text, { tEnd: m.tEnd, sttMs: m.sttMs, audioMs: m.audioMs });
+    runTurn(m.text, { tEnd: fromWall(m.tEnd), sttMs: m.sttMs, audioMs: m.audioMs });
   } else if (m.type === 'transcribed') {
     pending.get(`stt:${m.id}`)?.(m);
   } else if (m.type === 'stats') {

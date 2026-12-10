@@ -10,6 +10,9 @@ env.backends.onnx.wasm.numThreads = THREADS.ears;
 
 const FRAME_MS = (VAD.frame / VAD.sampleRate) * 1000;
 const send = (msg, transfer) => self.postMessage(msg, transfer || []);
+// Each worker's performance.now() starts at its own creation, so raw values are not comparable
+// with the page's clock. Send absolute times (ms since epoch, sub-ms precision) instead.
+const wallNow = () => performance.timeOrigin + performance.now();
 
 let vad = null;
 let stt = null;
@@ -93,7 +96,7 @@ async function onFrame(frame) {
       speechLen = 0;
       for (const f of preRoll) append(f);
       preRoll.length = 0;
-      send({ type: 'speech_start', t: performance.now() });
+      send({ type: 'speech_start', t: wallNow() });
     }
     return;
   }
@@ -113,7 +116,7 @@ function append(frame) {
 
 async function endTurn(silentMs) {
   recording = false;
-  const tEnd = performance.now(); // the moment we decided the user finished
+  const tEnd = wallNow(); // the moment we decided the user finished (wall clock)
   // Drop most of the trailing silence, keep a little padding.
   const trailing = Math.max(0, Math.floor(((silentMs - 120) / 1000) * VAD.sampleRate));
   const len = Math.max(0, speechLen - trailing);
@@ -125,7 +128,7 @@ async function endTurn(silentMs) {
   const audio = speech.slice(0, len);
   send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs, backlog });
   const { text, ms } = await transcribe(audio);
-  send({ type: 'transcript', text, sttMs: performance.now() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd });
+  send({ type: 'transcript', text, sttMs: wallNow() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd });
 }
 
 async function transcribe(audio) {
