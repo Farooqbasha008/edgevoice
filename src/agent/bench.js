@@ -22,6 +22,9 @@ export const CASES = [
   { q: 'Remind me in 30 seconds.', tool: 'set_timer', args: (a) => +a.seconds === 30 || +a.minutes === 0.5 },
   { q: 'What is 23 times 47?', tool: 'calculate', result: 1081 },
   { q: 'What is 15 percent of 200?', tool: 'calculate', result: 30 },
+  { q: 'Remember that my favourite colour is blue.', tool: 'remember', args: (a) => /blue/i.test(a.fact || '') },
+  { q: 'What do you remember about me?', tool: 'recall' },
+  { q: "What's my name?", notes: ["The user's name is Sam"], say: { has: /sam/i } },
   { q: 'Tell me about Albert Einstein.', say: { has: /physic|relativ|scien/i } },
   { q: 'Thank you!', say: {} },
 ];
@@ -57,7 +60,7 @@ export async function runBench(brain, log) {
   const saved = brain.history;
   for (const c of CASES) {
     brain.history = [];
-    const out = await brain.reply(c.q, { record: false });
+    const out = await brain.reply(c.q, { record: false, notes: c.notes || [] });
     const fails = check(c, out);
     const rec = {
       q: c.q, pass: fails.length === 0, fails,
@@ -73,8 +76,9 @@ export async function runBench(brain, log) {
   return {
     passed, total: results.length,
     identity: group((c) => c.say?.has?.source?.includes('nova')),
-    tools: group((c) => !!c.tool),
-    chat: group((c) => c.say && !c.say.has?.source?.includes('nova')),
+    tools: group((c) => !!c.tool && !['remember', 'recall'].includes(c.tool)),
+    chat: group((c) => c.say && !c.notes && !c.say.has?.source?.includes('nova')),
+    memory: group((c) => c.notes || ['remember', 'recall'].includes(c.tool)),
     avgFirstTokenMs: results.reduce((a, r) => a + (r.firstTokenMs || 0), 0) / results.length,
     failed: results.filter((r) => !r.pass).map((r) => `${r.q} → ${r.fails.join('; ')}`),
   };

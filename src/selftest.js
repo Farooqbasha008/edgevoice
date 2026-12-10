@@ -64,7 +64,7 @@ export async function runSelfTest(hooks, say) {
   const bench = await runBench(brain, (rec) => telemetry.log('bench_case', rec));
   telemetry.log('bench_summary', bench);
   summary.llm.push({ firstTokenMs: bench.avgFirstTokenMs });
-  say(`Brain test: ${bench.passed}/${bench.total} passed (who-am-I ${bench.identity}, tools ${bench.tools}, chat ${bench.chat}).`);
+  say(`Brain test: ${bench.passed}/${bench.total} passed (who-am-I ${bench.identity}, tools ${bench.tools}, memory ${bench.memory}, chat ${bench.chat}).`);
   for (const f of bench.failed.slice(0, 6)) say(`  ✗ ${f}`);
   const avg = (k) => summary.llm.reduce((a, s) => a + (s[k] || 0), 0) / summary.llm.length;
 

@@ -13,7 +13,7 @@ const progressFiles = {}; // key → {group, loaded, total}
 let plan = {};
 
 export const ui = {
-  init({ ears, onEarsTest, sid, debug, onStart, onType, onStop, onBargeIn, onReset, onSelfTest, onCopyReport }) {
+  init({ ears, onEarsTest, onForget, sid, debug, onStart, onType, onStop, onBargeIn, onReset, onSelfTest, onCopyReport }) {
     $('sid').textContent = sid;
     if (debug) $('sid').textContent += ' · debug';
     $('selftest').onclick = onSelfTest;
@@ -28,6 +28,7 @@ export const ui = {
     try { const saved = localStorage.getItem('edgevoice.ears'); if (saved && ears.some((m) => m.key === saved)) sel.value = saved; } catch {}
     sel.onchange = () => { try { localStorage.setItem('edgevoice.ears', sel.value); } catch {} };
     $('earstest').onclick = onEarsTest;
+    $('forget').onclick = () => { if (confirm('Delete everything Nova remembers about you on this device?')) onForget(); };
     $('start').onclick = onStart;
     $('stop').onclick = onStop;
     $('reset').onclick = onReset;
@@ -43,6 +44,13 @@ export const ui = {
   },
 
   selectedEars() { return $('ears').value; },
+
+  storage(r, m) {
+    const parts = [];
+    if (r) parts.push(`${r.usedMB ?? '?'} MB used of ${r.quotaMB ? Math.round(r.quotaMB / 1024) + ' GB' : '?'}`, r.persisted ? 'protected from eviction' : 'not protected (browser may clear it)');
+    if (m) parts.push(`memory: ${m.facts} facts, ${m.episodes} past turns`);
+    $('storage').textContent = `Storage: ${parts.join(' · ') || 'unavailable'}`;
+  },
 
   enableEarsTest(on) { $('earstest').disabled = !on; },
 

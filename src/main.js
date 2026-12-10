@@ -9,6 +9,8 @@ import { ui } from './ui.js';
 import { DEBUG, probeDevice, startWatchers, telemetry } from './telemetry.js';
 import { runSelfTest, wer } from './selftest.js';
 import { toolByName } from './agent/tools.js';
+import { memory } from './agent/memory.js';
+import { requestPersistence, storageReport } from './storage.js';
 
 const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSince: performance.now() };
 let ctx, player, ears, voice, brain, micStream;
@@ -36,6 +38,13 @@ async function start() {
     vad: VAD, brainCfg: { ctx: BRAIN.ctx, maxReplyTokens: BRAIN.maxReplyTokens, keepTurns: BRAIN.keepTurns },
   });
   ui.log('sys', `Cores: ${device.cores || '?'} · threads → brain ${THREADS.brain}, speech-to-text ${THREADS.stt}, voice ${THREADS.voice} · isolated: ${device.isolated}`);
+
+  // Protect downloaded models from eviction (the browser's "flash partition"), then report usage.
+  requestPersistence().then(async (p) => {
+    const [r, m] = await Promise.all([storageReport(), memory.stats().catch(() => null)]);
+    telemetry.log('storage', { ...p, ...(r || {}), memory: m });
+    ui.storage(r, m);
+  });
 
   // The AudioContext must be created inside the click handler (autoplay rules, iOS).
   ctx = new AudioContext({ latencyHint: 'interactive' });
@@ -124,7 +133,10 @@ async function loadBrain() {
   const info = await brain.load((loaded, total) => ui.progress('brain', 'brain', loaded, total));
   ui.progressDone('brain');
   ui.hud({ brainLoadMs: info.ms, brainThreads: info.threads, model: info.model });
-  telemetry.log('brain_bench', { key: info.key, tokPerSec: info.benchTokPerSec, promptTokPerSec: info.benchPromptTokPerSec, primeMs: info.primeMs });
+  telemetry.log('brain_bench', { key: info.key, tokPerSec: info.benchTokPerSec, promptTokPerSec: info.benchPromptTokPerSec, primeMs: info.primeMs, primeCachedTokens: info.primeCachedTokens, primePromptTokens: info.primePromptTokens });
+  telemetry.log('hibernate', info.hibernate);
+  const h = info.hibernate;
+  if (h?.restored) ui.log('sys', `Persona restored from storage (${h.tokens} tokens in ${Math.round(h.restoreMs)} ms).`);
   return info;
 }
 
@@ -205,7 +217,12 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
   }
 
   const splitter = new ClauseSplitter(say);
+  // Page in long-term memory: facts that share words with what the user just said.
+  const tm = performance.now();
+  const notes = (await memory.recall(userText, 2).catch(() => [])).map((f) => f.text);
+  t.memory = { notes: notes.length, ms: performance.now() - tm };
   const { text, stats, aborted, toolCall } = await brain.reply(userText, {
+    notes,
     signal: t.abort.signal,
     onText: (d) => {
       if (turn?.id !== id) return;
@@ -218,10 +235,11 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
   t.llm = stats;
   t.replyChars = text.length;
   t.replyText = text;
+  t.userText = userText;
   if (turn?.id !== id) { finishTurnLog(t, 'interrupted'); return id; }
   if (toolCall && !aborted) {
     // The brain chose a tool: run it and speak its answer directly (no second model pass).
-    const r = runTool(toolCall);
+    const r = await runTool(toolCall);
     t.tool = { name: toolCall.name || null, args: toolCall.args || null, ok: !r.error, error: r.error || null, ms: r.ms };
     if (t.firstTokenMs === null) t.firstTokenMs = performance.now() - t.tEnd;
     bubble.textContent = r.say;
@@ -229,6 +247,7 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
     brain.remember(userText, r.say);
     t.replyChars = r.say.length; t.replyText = r.say;
     t.llmDone = true;
+    t.userText = userText;
     reportTurn(); maybeFinishTurn();
     return id;
   }
@@ -241,17 +260,18 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
 }
 
 /** Execute a parsed tool call. Unknown tools and bad arguments degrade to a spoken apology. */
-function runTool(call) {
+async function runTool(call) {
   const t0 = performance.now();
   const tool = call.name && toolByName(call.name);
   let r;
   if (call.error || !tool) r = { say: "Sorry, I didn't manage to do that.", error: call.error || `unknown tool ${call.name}` };
   else {
-    try { r = tool.run(call.args || {}, { onTimer: onTimerDone }); }
+    try { r = await tool.run(call.args || {}, { onTimer: onTimerDone }); }
     catch (err) { r = { say: "Sorry, I didn't manage to do that.", error: String(err?.message || err) }; }
   }
   r.ms = performance.now() - t0;
-  telemetry.log('tool', { name: call.name || null, args: call.args || null, ok: !r.error, error: r.error || null, ms: r.ms, raw: (call.raw || '').slice(0, 200) });
+  const args = tool?.private ? telemetry.text(JSON.stringify(call.args || {})) : call.args || null;
+  telemetry.log('tool', { name: call.name || null, args, ok: !r.error, error: r.error || null, ms: r.ms, raw: tool?.private ? telemetry.text(call.raw || '') : (call.raw || '').slice(0, 200) });
   return r;
 }
 
@@ -301,6 +321,10 @@ function maybeFinishTurn(native = false) {
   const t = turn;
   turn = null;
   finishTurnLog(t, 'done');
+  // Episodic memory: a dated log of real conversations (not tests or announcements).
+  if (t.userText && (t.source === 'voice' || t.source === 'typed')) {
+    memory.logEpisode(t.userText, t.replyText || '', { tool: t.tool?.name || null }).catch(() => {});
+  }
   pending.get(`turn:${t.id}`)?.(t);
   resumeListening();
 }
@@ -312,7 +336,7 @@ function finishTurnLog(t, outcome) {
     speechMs: t.speechMs, sttMs: t.sttMs,
     firstTokenMs: t.firstTokenMs, firstClauseMs: t.firstClauseAt, firstAudioMs: t.firstAudioAt ? t.firstAudioAt - t.tEnd : null,
     endMs: performance.now() - t.tEnd,
-    llm: t.llm, tool: t.tool || null, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
+    llm: t.llm, tool: t.tool ? { ...t.tool, args: toolByName(t.tool.name)?.private ? null : t.tool.args } : null, memory: t.memory || null, replyChars: t.replyChars, reply: telemetry.text(t.replyText || ''),
     tts: { clauses: t.clauses.length, synthMs: t.synthMs, audioMs: t.audioMs, rtf: t.audioMs ? t.synthMs / t.audioMs : null },
     clauses: t.clauses, gaps: t.gaps, gapMs: t.gapMs, nativeVoice: S.nativeVoice,
   });
@@ -455,6 +479,12 @@ startWatchers();
 ui.init({
   ears: MODELS.ears,
   onEarsTest: startEarsTest,
+  onForget: async () => {
+    await memory.clearAll();
+    telemetry.log('memory_cleared', {});
+    ui.log('sys', 'Memory cleared: Nova has forgotten everything you told her.');
+    ui.storage(await storageReport(), await memory.stats());
+  },
   sid: telemetry.sid,
   debug: DEBUG,
   onStart: start,

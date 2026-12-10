@@ -3,8 +3,12 @@
 // The brain only decides WHICH tool and with WHAT arguments; the exact answer comes from code,
 // so a 230M model never has to know the time or do arithmetic itself.
 //
-// Each tool: { name, description, parameters (JSON schema), run(args, ctx) -> { say, data } }.
+// Each tool: { name, description, parameters (JSON schema), run(args, ctx) -> { say, data } }
+// (run may be async). `private: true` marks tools whose arguments are personal and must not be
+// sent in telemetry unless debug logging is on.
 // `say` is spoken directly (no second model pass), which keeps a tool turn as fast as a chat turn.
+
+import { memory, spoken } from './memory.js';
 
 const fmtTime = (d) => d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
 const fmtDate = (d) => d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
@@ -127,6 +131,44 @@ export const TOOLS = [
     },
   },
 ];
+
+const join = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+
+TOOLS.push(
+  {
+    name: 'remember',
+    private: true,
+    description: 'Save a lasting fact about the user, written in the third person, e.g. "The user\'s name is Sam".',
+    parameters: { type: 'object', properties: { fact: { type: 'string' } }, required: ['fact'] },
+    run: async (a, ctx) => {
+      if (!a.fact) return { say: 'What should I remember?', error: 'no fact' };
+      if (!ctx?.dryRun) await memory.addFact(a.fact);
+      return { say: "Okay, I'll remember that." };
+    },
+  },
+  {
+    name: 'recall',
+    private: true,
+    description: 'Look up what the user has told you before. Leave query empty to list recent facts.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: [] },
+    run: async (a) => {
+      const hits = await memory.recall(a.query || '', 3);
+      if (!hits.length) return { say: a.query ? "I don't have anything saved about that." : "You haven't asked me to remember anything yet." };
+      return { say: `You told me that ${join(hits.map((f) => spoken(f.text)))}.`, data: { n: hits.length } };
+    },
+  },
+  {
+    name: 'forget',
+    private: true,
+    description: 'Delete saved facts about the user that match the query.',
+    parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    run: async (a, ctx) => {
+      if (ctx?.dryRun) return { say: "Okay, I've forgotten that." };
+      const gone = await memory.forget(a.query || '');
+      return { say: gone.length ? "Okay, I've forgotten that." : "I didn't have anything saved about that.", data: { n: gone.length } };
+    },
+  },
+);
 
 export const toolByName = (name) => TOOLS.find((t) => t.name === name);
 

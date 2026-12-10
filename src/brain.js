@@ -4,6 +4,9 @@ import { Wllama } from '@wllama/wllama';
 import { BRAIN, MODELS, RUNTIME, THREADS } from './config.js';
 import { exampleMessages, systemPrompt } from './agent/persona.js';
 import { looksLikeToolCall, parseToolCall } from './agent/toolcall.js';
+import { blobGet, blobPrune, blobPut, hashKey } from './storage.js';
+
+const ENGINE_VERSION = '4.0.0'; // a saved prompt cache only restores into the same engine and model
 
 // One loaded model: a wllama instance plus its metadata.
 async function loadEngine(model, onProgress) {
@@ -30,13 +33,58 @@ export class Brain {
     this.lastStats = null;
   }
 
-  /** Load the model, prime the persona, and measure decode speed on this device. */
+  /** Load the model, restore or build the persona's prompt cache, and measure decode speed. */
   async load(onProgress) {
     const model = MODELS.brain;
     const e = await loadEngine(model, onProgress);
     this._use(e);
+    const hibernate = await this._restorePersona();
     const bench = await this._prime();
-    return { ms: e.loadMs, threads: this.threads, model: model.label, key: model.key, sizeMB: model.approxMB, ...bench };
+    if (!hibernate.restored) Object.assign(hibernate, await this._savePersona());
+    return { ms: e.loadMs, threads: this.threads, model: model.label, key: model.key, sizeMB: model.approxMB, ...bench, hibernate };
+  }
+
+  // ---------- hibernate: the persona's processed prompt, saved to storage ----------
+  // Like a device that suspends RAM to flash and resumes instantly: after the first start,
+  // the KV cache holding the processed persona card and examples is written to OPFS, and later
+  // starts load it back instead of re-reading ~600 tokens. The file name is a hash of
+  // everything that shapes that cache (engine, model, context size, prompt text including
+  // today's date), so a changed prompt or model never restores a stale cache.
+
+  _snapshotName() {
+    const fixed = JSON.stringify(this._messages('', []).slice(0, -1));
+    return `kv-${hashKey([ENGINE_VERSION, this.model.file, BRAIN.ctx, fixed].join('|'))}.bin`;
+  }
+
+  async _restorePersona() {
+    const name = this._snapshotName();
+    const out = { name, restored: false };
+    const t0 = performance.now();
+    try {
+      const data = await blobGet(name);
+      if (!data) return { ...out, reason: 'none saved' };
+      out.bytes = data.byteLength;
+      out.tokens = await this.llm.restoreSlotState(data, 0);
+      out.restored = out.tokens > 0;
+      out.restoreMs = performance.now() - t0;
+    } catch (err) {
+      out.error = String(err?.message || err).slice(0, 200);
+      blobPrune('kv-', '').catch(() => {}); // unusable snapshot: drop it, rebuild below
+    }
+    return out;
+  }
+
+  async _savePersona() {
+    const name = this._snapshotName();
+    const t0 = performance.now();
+    try {
+      const state = await this.llm.saveSlotState(0);
+      const where = await blobPut(name, state);
+      await blobPrune('kv-', name); // keep only the current snapshot
+      return { savedBytes: state.byteLength, saveMs: performance.now() - t0, savedTo: where };
+    } catch (err) {
+      return { saveError: String(err?.message || err).slice(0, 200) };
+    }
   }
 
   _use(e) {
@@ -59,6 +107,8 @@ export class Brain {
     });
     return {
       primeMs: performance.now() - t0,
+      primeCachedTokens: timings?.cache_n ?? null,
+      primePromptTokens: timings?.prompt_n ?? null,
       benchTokPerSec: timings?.predicted_per_second ?? null,
       benchPromptTokPerSec: timings?.prompt_per_second ?? null,
     };
@@ -77,9 +127,12 @@ export class Brain {
    * Prompt layout, fixed part first so the KV cache reuses it on every turn:
    *   [persona card + tool list] [example exchanges] | [last N turns] [this user turn]
    */
-  _messages(userText, history = this.history) {
+  _messages(userText, history = this.history, notes = []) {
     const keep = history.slice(-BRAIN.keepTurns * 2);
-    return [{ role: 'system', content: systemPrompt() }, ...exampleMessages(), ...keep, { role: 'user', content: userText }];
+    // Recalled facts ride along with this turn only (never in the fixed prefix, so the cached
+    // persona stays valid, and never in history, so they don't pile up).
+    const content = notes.length ? `${notes.map((n) => `Memory: ${n}`).join('\n')}\n${userText}` : userText;
+    return [{ role: 'system', content: systemPrompt() }, ...exampleMessages(), ...keep, { role: 'user', content }];
   }
 
   async _run(messages, extra = {}) {
@@ -100,7 +153,7 @@ export class Brain {
    * ("[get_time()]") is buffered, never spoken, and generation stops as soon as the call is
    * complete; it is returned as toolCall for the harness to run.
    */
-  async reply(userText, { onText, signal, record = true } = {}) {
+  async reply(userText, { onText, signal, record = true, notes = [] } = {}) {
     const t0 = performance.now();
     const stopper = new AbortController();
     const onOuterAbort = () => stopper.abort();
@@ -138,7 +191,7 @@ export class Brain {
 
     try {
       await this.llm.createChatCompletion({
-        messages: this._messages(userText),
+        messages: this._messages(userText, this.history, notes),
         temperature: BRAIN.temperature,
         temp: BRAIN.temperature,
         ...BRAIN.sampling,

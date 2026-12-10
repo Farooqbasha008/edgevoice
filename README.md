@@ -73,6 +73,19 @@ harness supplies what it can't: identity, exact answers and actions. The model o
 - `bench.js` - 16 scripted questions with expected behaviour (identity, tool choice, chat), scored on
   your device during `?selftest` and logged as `bench_case` / `bench_summary`.
 
+## Memory and storage (embedded concepts, in the browser)
+
+| Embedded idea | Here |
+|---|---|
+| Protected flash partition | `navigator.storage.persist()` asks the browser not to evict the ~260 MB of models (`src/storage.js`) |
+| Partition table | `navigator.storage.estimate()` shown in Diagnostics and logged as `storage` |
+| Suspend to flash, instant resume | The processed persona prompt (KV cache) is saved to OPFS with wllama's `saveSlotState` and restored on later starts (`hibernate` event). Keyed by a hash of engine, model, context and prompt text, so a stale cache is never restored |
+| Fixed-size log partition | Conversation log in IndexedDB is a ring buffer of the last 300 turns |
+| RAM vs disk paging (MemGPT) | Context window = working memory; facts in IndexedDB = long-term memory, paged in by keyword before each turn (`src/agent/memory.js`). The harness pages, not the model |
+
+Memory tools: `remember`, `recall`, `forget`. Everything stays on the device; "Forget everything" in
+Diagnostics wipes it. Personal facts are never sent in telemetry (only with `?debug`).
+
 ## Telemetry and self-test
 
 Every stage logs structured events (load times, per-turn timeline, per-clause voice timing, VAD cost,
