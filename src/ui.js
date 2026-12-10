@@ -13,7 +13,7 @@ const progressFiles = {}; // key → {group, loaded, total}
 let plan = {};
 
 export const ui = {
-  init({ brains, sid, debug, onStart, onType, onStop, onBargeIn, onReset, onSelfTest, onCopyReport }) {
+  init({ ears, onEarsTest, sid, debug, onStart, onType, onStop, onBargeIn, onReset, onSelfTest, onCopyReport }) {
     $('sid').textContent = sid;
     if (debug) $('sid').textContent += ' · debug';
     $('selftest').onclick = onSelfTest;
@@ -23,8 +23,11 @@ export const ui = {
       catch { const blob = new Blob([text], { type: 'application/json' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `edgevoice-${sid}.json`; a.click(); }
       setTimeout(() => { $('copyreport').textContent = 'Copy report'; }, 1500);
     };
-    const sel = $('brain');
-    for (const b of brains) sel.add(new Option(b.label, b.key));
+    const sel = $('ears');
+    for (const m of ears) sel.add(new Option(m.label, m.key));
+    try { const saved = localStorage.getItem('edgevoice.ears'); if (saved && ears.some((m) => m.key === saved)) sel.value = saved; } catch {}
+    sel.onchange = () => { try { localStorage.setItem('edgevoice.ears', sel.value); } catch {} };
+    $('earstest').onclick = onEarsTest;
     $('start').onclick = onStart;
     $('stop').onclick = onStop;
     $('reset').onclick = onReset;
@@ -39,11 +42,13 @@ export const ui = {
     }
   },
 
-  selectedBrain() { return $('brain').value; },
+  selectedEars() { return $('ears').value; },
+
+  enableEarsTest(on) { $('earstest').disabled = !on; },
 
   lockStart(on) {
     $('start').disabled = on;
-    $('brain').disabled = on;
+    $('ears').disabled = on;
     $('setup').hidden = on;
   },
 

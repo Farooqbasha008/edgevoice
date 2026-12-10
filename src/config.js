@@ -10,6 +10,9 @@ export const THREADS = {
   voice: 1,
   brain: isolated ? Math.max(1, Math.min(4, cores - 2)) : 1,
 };
+// Speech-to-text runs only after you stop talking, while the brain is idle (half-duplex),
+// so it can borrow the brain's cores for that moment.
+THREADS.stt = THREADS.brain;
 
 export const RUNTIME = {
   ortWasm: {
@@ -21,17 +24,18 @@ export const RUNTIME = {
 
 export const MODELS = {
   vad: { id: 'onnx-community/silero-vad', approxMB: 2 },
-  stt: { id: 'onnx-community/moonshine-tiny-ONNX', dtype: 'q8', approxMB: 28 },
+  // Speech-to-text choices. Whisper base is the only small model with a published Indian-accent
+  // score (Svarah benchmark: 13.6% word error); Moonshine is faster but trained on less accent data.
+  ears: [
+    { key: 'whisper-base', label: 'Whisper base.en (77 MB, best for Indian accents)', id: 'onnx-community/whisper-base.en', dtype: 'q8', approxMB: 77, kind: 'whisper' },
+    { key: 'moonshine-base', label: 'Moonshine base (63 MB)', id: 'onnx-community/moonshine-base-ONNX', dtype: 'q8', approxMB: 63, kind: 'moonshine' },
+    { key: 'moonshine-tiny', label: 'Moonshine tiny (28 MB, fastest)', id: 'onnx-community/moonshine-tiny-ONNX', dtype: 'q8', approxMB: 28, kind: 'moonshine' },
+  ],
   // tiny-voca-english: 4.5M params, source-filter synthesizer (no neural vocoder), ~300x real time.
   // Voice 0 = a000, the "assistant" female voice (best UTMOS 4.55). 1 = am6, assistant male.
   tts: { repo: 'oddadmix/tiny-voca-english', model: 'onnx/model.onnx', voice: 0, speed: 1.0, approxMB: 27 },
-  // Progressive brain: start with the small model so the app is usable fast, then upgrade in the
-  // background when this device is fast enough (decided from measured decode speed).
-  // QAD = quantization-aware distilled: 4-bit weights trained to lose less quality.
-  brains: [
-    { key: 'lfm230', label: 'LFM2.5 230M', repo: 'LiquidAI/LFM2.5-230M-GGUF', file: 'LFM2.5-230M-QAD-Q4_0.gguf', approxMB: 149 },
-    { key: 'lfm350', label: 'LFM2.5 350M', repo: 'LiquidAI/LFM2.5-350M-GGUF', file: 'LFM2.5-350M-QAD-Q4_0.gguf', approxMB: 219 },
-  ],
+  // One small brain: LFM2.5-230M, quantization-aware 4-bit (149 MB).
+  brain: { key: 'lfm230', label: 'LFM2.5 230M', repo: 'LiquidAI/LFM2.5-230M-GGUF', file: 'LFM2.5-230M-QAD-Q4_0.gguf', approxMB: 149 },
 };
 
 // Turn detection, in the units the ears worker uses (16 kHz, 512-sample frames = 32 ms).
@@ -45,17 +49,6 @@ export const VAD = {
   minSpeechMs: 250,   // shorter bursts are ignored (coughs, clicks)
   maxSpeechS: 20,     // force a turn end after this long
 };
-
-// Brain modes shown in the picker. 'auto' = start small, upgrade when the device allows.
-export const BRAIN_MODES = [
-  { key: 'auto', label: 'Auto: start small, upgrade if fast enough (149 MB, then +219 MB)', start: 'lfm230', upgrade: 'lfm350' },
-  { key: 'lfm230', label: 'Small only: LFM2.5 230M (149 MB)', start: 'lfm230' },
-  { key: 'lfm350', label: 'Better only: LFM2.5 350M (219 MB)', start: 'lfm350' },
-];
-
-// Upgrade rule (first principles): the bigger model reads ~1.5x the bytes per token, so it decodes
-// ~1.5x slower. Speech consumes ~3-4 tokens/s; keep 2x headroom for the voice and ears.
-export const UPGRADE = { minSmallTokPerSec: 12, minMemGB: 4, idleMs: 4000 };
 
 export const BRAIN = {
   ctx: 2048,

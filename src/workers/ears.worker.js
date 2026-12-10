@@ -1,12 +1,13 @@
-// Ears: voice activity detection (Silero v5) + speech-to-text (Moonshine tiny).
-// One ONNX Runtime instance, one thread. Frames arrive straight from the audio
+// Ears: voice activity detection (Silero v5) + speech-to-text (Whisper base.en or Moonshine).
+// One ONNX Runtime instance. STT borrows the brain's threads: it only runs after you stop
+// talking, when the brain is idle. Frames arrive straight from the audio
 // worklet through a MessagePort, so the main thread never touches raw audio.
 import { AutoModel, Tensor, env, pipeline } from '@huggingface/transformers';
 import { MODELS, RUNTIME, THREADS, VAD } from '../config.js';
 
 env.allowLocalModels = false;
 env.backends.onnx.wasm.wasmPaths = { ...RUNTIME.ortWasm };
-env.backends.onnx.wasm.numThreads = THREADS.ears;
+env.backends.onnx.wasm.numThreads = THREADS.stt;
 
 const FRAME_MS = (VAD.frame / VAD.sampleRate) * 1000;
 const send = (msg, transfer) => self.postMessage(msg, transfer || []);
@@ -16,6 +17,7 @@ const wallNow = () => performance.timeOrigin + performance.now();
 
 let vad = null;
 let stt = null;
+let earsModel = MODELS.ears[0];
 let vadState = null;
 let srTensor = null;
 
@@ -60,13 +62,13 @@ async function load() {
   send({ type: 'vad_ok', silenceProb: p0 });
   resetVadState();
   const t1 = performance.now();
-  stt = await pipeline('automatic-speech-recognition', MODELS.stt.id, {
-    dtype: MODELS.stt.dtype, device: 'wasm', progress_callback: progress('stt'),
+  stt = await pipeline('automatic-speech-recognition', earsModel.id, {
+    dtype: earsModel.dtype, device: 'wasm', progress_callback: progress('stt'),
   });
   const sttLoadMs = performance.now() - t1;
   const t2 = performance.now();
   await stt(new Float32Array(VAD.sampleRate), { max_new_tokens: 4 });
-  send({ type: 'ready', ms: performance.now() - t0, detail: { vadLoadMs: vadMs, sttLoadMs, sttWarmupMs: performance.now() - t2, threads: THREADS.ears } });
+  send({ type: 'ready', ms: performance.now() - t0, detail: { model: earsModel.key, vadLoadMs: vadMs, sttLoadMs, sttWarmupMs: performance.now() - t2, threads: THREADS.stt } });
 }
 
 function resetVadState() {
@@ -127,22 +129,51 @@ async function endTurn(silentMs) {
 
   const audio = speech.slice(0, len);
   send({ type: 'speech_end', tEnd, audioMs: (len / VAD.sampleRate) * 1000, silenceWaitMs: silentMs, backlog });
-  const { text, ms } = await transcribe(audio);
-  send({ type: 'transcript', text, sttMs: wallNow() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd });
+  const { text, ms, level } = await transcribe(audio);
+  send({ type: 'transcript', text, sttMs: wallNow() - tEnd, sttRunMs: ms, audioMs: (len / VAD.sampleRate) * 1000, tEnd, level });
+}
+
+/**
+ * Condition the clip like a hardware front end before recognition: remove DC offset and bring
+ * speech to a steady level (about -20 dBFS RMS), never past the peak limit or 10x gain.
+ * Models are trained on level-normalised audio; a quiet laptop mic is far below that.
+ */
+function condition(audio) {
+  let mean = 0;
+  for (let i = 0; i < audio.length; i++) mean += audio[i];
+  mean /= audio.length || 1;
+  let sq = 0, peak = 0, clipped = 0;
+  for (let i = 0; i < audio.length; i++) {
+    const v = audio[i] - mean;
+    audio[i] = v;
+    sq += v * v;
+    const a = Math.abs(v);
+    if (a > peak) peak = a;
+    if (a > 0.98) clipped++;
+  }
+  const rms = Math.sqrt(sq / (audio.length || 1));
+  const gain = Math.min(10, 0.1 / Math.max(rms, 1e-6), 0.95 / Math.max(peak, 1e-6));
+  for (let i = 0; i < audio.length; i++) audio[i] *= gain;
+  const db = (x) => Math.round(20 * Math.log10(Math.max(x, 1e-6)) * 10) / 10;
+  return { rmsDb: db(rms), peakDb: db(peak), clipPct: Math.round((clipped / (audio.length || 1)) * 1e4) / 100, gain: Math.round(gain * 100) / 100 };
 }
 
 async function transcribe(audio) {
   const t = performance.now();
-  // Moonshine produces about 6 tokens per second of speech; cap generation to stop runaway output.
-  const maxTokens = Math.ceil((audio.length / VAD.sampleRate) * 6.5) + 6;
+  const level = condition(audio);
+  // Cap generation to stop runaway output (~3 words/s of speech, ~1.5 tokens per word).
+  const maxTokens = Math.ceil((audio.length / VAD.sampleRate) * 7) + 8;
   const out = await stt(audio, { max_new_tokens: maxTokens });
-  const text = ((Array.isArray(out) ? out[0]?.text : out?.text) || '').trim();
-  return { text, ms: performance.now() - t };
+  let text = ((Array.isArray(out) ? out[0]?.text : out?.text) || '').trim();
+  // Whisper marks non-speech as [BLANK_AUDIO], (music), etc.: treat as nothing heard.
+  text = text.replace(/\[[^\]]*\]|\([^)]*\)/g, '').replace(/\s+/g, ' ').trim();
+  return { text, ms: performance.now() - t, level };
 }
 
 self.onmessage = (e) => {
   const m = e.data;
   if (m.type === 'init') {
+    earsModel = MODELS.ears.find((x) => x.key === m.model) || MODELS.ears[0];
     m.port.onmessage = (ev) => {
       const f = ev.data;
       backlog++;
@@ -156,7 +187,8 @@ self.onmessage = (e) => {
     paused = false;
   } else if (m.type === 'transcribe') {
     // Self-test: transcribe a given 16 kHz clip directly (no microphone).
-    transcribe(m.audio).then(({ text, ms }) => send({ type: 'transcribed', id: m.id, text, ms, audioMs: (m.audio.length / VAD.sampleRate) * 1000 }))
+    const audioMs = (m.audio.length / VAD.sampleRate) * 1000;
+    transcribe(m.audio).then(({ text, ms, level }) => send({ type: 'transcribed', id: m.id, text, ms, audioMs, level }))
       .catch((err) => send({ type: 'transcribed', id: m.id, error: String(err?.message || err) }));
   } else if (m.type === 'config') {
     Object.assign(VAD, m.vad || {});

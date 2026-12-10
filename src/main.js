@@ -4,11 +4,10 @@
 import { Brain } from './brain.js';
 import { Player } from './audio/player.js';
 import { ClauseSplitter } from './text.js';
-import { instantReply } from './instant.js';
-import { BRAIN, BRAIN_MODES, MODELS, THREADS, UPGRADE, VAD, VOICE } from './config.js';
+import { BRAIN, MODELS, THREADS, VAD, VOICE } from './config.js';
 import { ui } from './ui.js';
 import { DEBUG, probeDevice, startWatchers, telemetry } from './telemetry.js';
-import { runSelfTest } from './selftest.js';
+import { runSelfTest, wer } from './selftest.js';
 
 const S = { state: 'off', bargeIn: false, nativeVoice: false, turn: 0, stateSince: performance.now() };
 let ctx, player, ears, voice, brain, micStream;
@@ -32,10 +31,10 @@ async function start() {
   const device = probeDevice();
   telemetry.log('session', {
     device, threads: THREADS, url: location.pathname + location.search,
-    models: { stt: MODELS.stt.id, tts: MODELS.tts.repo, brainMode: ui.selectedBrain() },
+    models: { stt: earsChoice().id, tts: MODELS.tts.repo, brain: MODELS.brain.file },
     vad: VAD, brainCfg: { ctx: BRAIN.ctx, maxReplyTokens: BRAIN.maxReplyTokens, keepTurns: BRAIN.keepTurns },
   });
-  ui.log('sys', `Cores: ${device.cores || '?'} · threads → brain ${THREADS.brain}, ears ${THREADS.ears}, voice ${THREADS.voice} · isolated: ${device.isolated}`);
+  ui.log('sys', `Cores: ${device.cores || '?'} · threads → brain ${THREADS.brain}, speech-to-text ${THREADS.stt}, voice ${THREADS.voice} · isolated: ${device.isolated}`);
 
   // The AudioContext must be created inside the click handler (autoplay rules, iOS).
   ctx = new AudioContext({ latencyHint: 'interactive' });
@@ -57,10 +56,7 @@ async function start() {
     ui.log('err', `Microphone blocked (${err.name}). You can still type below.`);
   }
 
-  S.brainMode = BRAIN_MODES.find((m) => m.key === ui.selectedBrain()) || BRAIN_MODES[0];
-  const brainKey = S.brainMode.start;
-  const brainInfo = MODELS.brains.find((m) => m.key === brainKey) || MODELS.brains[0];
-  ui.progressPlan({ ears: MODELS.vad.approxMB + MODELS.stt.approxMB, brain: brainInfo.approxMB, voice: MODELS.tts.approxMB });
+  ui.progressPlan({ ears: MODELS.vad.approxMB + earsChoice().approxMB, brain: MODELS.brain.approxMB, voice: MODELS.tts.approxMB });
 
   const t0 = performance.now();
   const timed = (name, p) => {
@@ -70,7 +66,7 @@ async function start() {
       (e) => { telemetry.log('load', { part: name, ok: false, ms: performance.now() - ts, error: String(e?.message || e).slice(0, 300) }); throw e; },
     );
   };
-  const results = await Promise.allSettled([timed('ears', loadEars()), timed('voice', loadVoice()), timed('brain', loadBrain(brainKey))]);
+  const results = await Promise.allSettled([timed('ears', loadEars()), timed('voice', loadVoice()), timed('brain', loadBrain())]);
   results.forEach((r, i) => { if (r.status === 'rejected') ui.log('err', `${['Ears', 'Voice', 'Brain'][i]} failed: ${r.reason?.message || r.reason}`); });
   if (results[2].status === 'rejected') { setState('off'); ui.lockStart(false); return; }
   S.earsReady = results[0].status === 'fulfilled';
@@ -82,62 +78,12 @@ async function start() {
   ui.enableSelfTest(true);
   setState('listening');
   if (micStream && results[0].status === 'fulfilled') await startMic();
+  ui.enableEarsTest(!!(micStream && S.earsReady));
   if (new URLSearchParams(location.search).has('selftest')) await selfTest();
-  planUpgrade(results[2].value);
 }
 
-// ---------- progressive brain ----------
-
-/**
- * Decide from measured numbers whether this device can afford the bigger brain:
- * decode speed of the small model, device memory, and the network's data-saver hint.
- */
-function planUpgrade(info) {
-  const target = S.brainMode.upgrade;
-  if (!target) return;
-  const conn = navigator.connection || {};
-  const memGB = navigator.deviceMemory;
-  const reasons = [];
-  if (!(info?.benchTokPerSec >= UPGRADE.minSmallTokPerSec)) reasons.push(`small brain ${info?.benchTokPerSec?.toFixed?.(1)} tok/s < ${UPGRADE.minSmallTokPerSec}`);
-  if (memGB && memGB < UPGRADE.minMemGB) reasons.push(`memory ${memGB} GB < ${UPGRADE.minMemGB}`);
-  if (conn.saveData) reasons.push('data saver on');
-  if (/(^|-)2g|3g/.test(conn.effectiveType || '')) reasons.push(`slow network ${conn.effectiveType}`);
-  telemetry.log('upgrade', { phase: reasons.length ? 'skipped' : 'planned', target, reasons, benchTokPerSec: info?.benchTokPerSec, memGB });
-  if (reasons.length) { ui.log('sys', `Staying on the small brain (${reasons.join(', ')}).`); return; }
-
-  const begin = () => {
-    // Start downloading only when the user is not mid-turn; the current brain keeps serving.
-    if (turn || S.state !== 'listening' || performance.now() - S.stateSince < UPGRADE.idleMs) { setTimeout(begin, 1000); return; }
-    const t0 = performance.now();
-    const target_ = MODELS.brains.find((m) => m.key === target);
-    ui.log('sys', `Downloading a better brain in the background (${target_.approxMB} MB). Keep talking.`);
-    ui.progressPlan({ ...ui.currentPlan(), brain: target_.approxMB });
-    ui.progressReset('brain');
-    telemetry.log('upgrade', { phase: 'download', target });
-    brain.prepareUpgrade(target, (loaded, total) => ui.progress('brain-up', 'brain', loaded, total))
-      .then((e) => {
-        ui.progressDone('brain');
-        telemetry.log('upgrade', { phase: 'loaded', target, ms: performance.now() - t0, loadMs: e.loadMs });
-        S.upgradeReady = true;
-        trySwap();
-      })
-      .catch((err) => {
-        telemetry.log('upgrade', { phase: 'failed', target, error: String(err?.message || err).slice(0, 300) });
-        ui.log('err', `Brain upgrade failed, staying on the small one: ${err?.message || err}`);
-      });
-  };
-  setTimeout(begin, UPGRADE.idleMs);
-}
-
-/** Swap brains only between turns, never while thinking or speaking. */
-async function trySwap() {
-  if (!S.upgradeReady || turn || S.state !== 'listening') return;
-  S.upgradeReady = false;
-  const info = await brain.swapIfReady();
-  if (!info) return;
-  telemetry.log('upgrade', { phase: 'swapped', ...info });
-  ui.hud({ model: info.label, brainThreads: info.threads });
-  ui.log('sys', `Upgraded to ${info.label}.`);
+function earsChoice() {
+  return MODELS.ears.find((m) => m.key === ui.selectedEars()) || MODELS.ears[0];
 }
 
 function loadEars() {
@@ -153,7 +99,7 @@ function loadEars() {
     ears.onerror = (e) => reject(new Error(e.message || 'ears worker crashed'));
     const ch = new MessageChannel();
     ears._micPort = ch.port1; // handed to the worklet later
-    ears.postMessage({ type: 'init', port: ch.port2 }, [ch.port2]);
+    ears.postMessage({ type: 'init', port: ch.port2, model: earsChoice().key }, [ch.port2]);
   });
 }
 
@@ -172,9 +118,9 @@ function loadVoice() {
   });
 }
 
-async function loadBrain(key) {
+async function loadBrain() {
   brain = new Brain();
-  const info = await brain.load(key, (loaded, total) => ui.progress('brain', 'brain', loaded, total));
+  const info = await brain.load((loaded, total) => ui.progress('brain', 'brain', loaded, total));
   ui.progressDone('brain');
   ui.hud({ brainLoadMs: info.ms, brainThreads: info.threads, model: info.model });
   telemetry.log('brain_bench', { key: info.key, tokPerSec: info.benchTokPerSec, promptTokPerSec: info.benchPromptTokPerSec, primeMs: info.primeMs });
@@ -207,7 +153,8 @@ function onEars(m) {
     if (!S.bargeIn) ears.postMessage({ type: 'pause' }); // half-duplex: deaf while answering
     setState('thinking');
   } else if (m.type === 'transcript') {
-    telemetry.log('stt', { ms: m.sttMs, runMs: m.sttRunMs, audioMs: m.audioMs, rtf: m.sttRunMs / Math.max(m.audioMs, 1), chars: m.text.length, text: telemetry.text(m.text) });
+    telemetry.log('stt', { model: earsChoice().key, ms: m.sttMs, runMs: m.sttRunMs, audioMs: m.audioMs, rtf: m.sttRunMs / Math.max(m.audioMs, 1), chars: m.text.length, ...m.level, text: telemetry.text(m.text) });
+    if (S.earsTest) { earsTestStep(m); return; }
     if (!m.text || !/[a-z0-9]/i.test(m.text)) { resumeListening(); return; }
     runTurn(m.text, { tEnd: fromWall(m.tEnd), sttMs: m.sttMs, audioMs: m.audioMs });
   } else if (m.type === 'transcribed') {
@@ -243,20 +190,6 @@ async function runTurn(userText, { tEnd = performance.now(), sttMs = null, audio
     t.sent++;
     voice.postMessage({ type: 'speak', text: clause, id: t.sent, turn: id });
   };
-
-  const instant = instantReply(userText, { lastReply: brain.lastReply() });
-  if (instant) {
-    bubble.textContent = instant.reply;
-    t.firstTokenMs = 0;
-    t.instant = instant.intent;
-    brain.remember(userText, instant.reply);
-    say(instant.reply);
-    t.llmDone = true;
-    t.replyChars = instant.reply.length;
-    t.replyText = instant.reply;
-    reportTurn();
-    return id;
-  }
 
   const splitter = new ClauseSplitter(say);
   const { text, stats, aborted } = await brain.reply(userText, {
@@ -325,7 +258,7 @@ function maybeFinishTurn(native = false) {
 /** One line per turn with the full timeline, all relative to the moment the user stopped. */
 function finishTurnLog(t, outcome) {
   telemetry.log('turn', {
-    id: t.id, outcome, source: t.source, instant: t.instant || null, brain: brain?.model?.key,
+    id: t.id, outcome, source: t.source, ears: earsChoice().key,
     speechMs: t.speechMs, sttMs: t.sttMs,
     firstTokenMs: t.firstTokenMs, firstClauseMs: t.firstClauseAt, firstAudioMs: t.firstAudioAt ? t.firstAudioAt - t.tEnd : null,
     endMs: performance.now() - t.tEnd,
@@ -341,7 +274,6 @@ function resumeListening() {
     if (turn) return;
     ears?.postMessage({ type: 'resume' });
     if (S.state !== 'off') setState('listening');
-    trySwap();
   }, S.bargeIn ? 0 : VOICE.echoTailMs);
 }
 
@@ -408,6 +340,47 @@ const hooks = {
   get nativeVoice() { return S.nativeVoice; },
 };
 
+// ---------- ears test: your own voice, known sentences ----------
+// Loopback audio is clean synthetic speech, so it cannot show how the ears do on a real voice
+// and microphone. Here you read fixed sentences; word error is measured against the text.
+
+const EARS_SENTENCES = [
+  'Tell me about Albert Einstein.',
+  'What is the weather like in Chennai today?',
+  'Please remind me to call my sister at six thirty.',
+  'Explain the difference between a derivative and an integral.',
+  'I would like to order two coffees and a sandwich.',
+];
+
+function startEarsTest() {
+  if (!S.earsReady || S.state !== 'listening') return;
+  S.earsTest = { i: 0, errs: [], model: earsChoice().key };
+  telemetry.log('ears_test', { phase: 'start', model: S.earsTest.model });
+  ui.log('sys', `Ears test: read each sentence aloud, at your normal pace (${EARS_SENTENCES.length} sentences).`);
+  ui.log('sys', `1. “${EARS_SENTENCES[0]}”`);
+}
+
+function earsTestStep(m) {
+  const T = S.earsTest;
+  const said = EARS_SENTENCES[T.i];
+  const e = wer(said, m.text || '');
+  T.errs.push(e);
+  telemetry.log('ears_test', { phase: 'sentence', model: T.model, i: T.i, wer: e, heard: m.text, said, ms: m.sttRunMs, audioMs: m.audioMs, ...m.level });
+  ui.log('user', m.text || '(nothing)');
+  ui.log('sys', `Heard ${Math.round((1 - e) * 100)}% of the words right.`);
+  T.i++;
+  if (T.i < EARS_SENTENCES.length) {
+    ui.log('sys', `${T.i + 1}. “${EARS_SENTENCES[T.i]}”`);
+  } else {
+    const avg = T.errs.reduce((a, b) => a + b, 0) / T.errs.length;
+    telemetry.log('ears_test', { phase: 'done', model: T.model, wer: avg });
+    ui.log('sys', `Ears test done: ${Math.round(avg * 100)}% word error with ${T.model}.`);
+    S.earsTest = null;
+    telemetry.flush();
+  }
+  resumeListening();
+}
+
 async function selfTest() {
   if (S.state !== 'listening') return;
   ears?.postMessage({ type: 'pause' });
@@ -430,7 +403,8 @@ async function selfTest() {
 
 startWatchers();
 ui.init({
-  brains: BRAIN_MODES,
+  ears: MODELS.ears,
+  onEarsTest: startEarsTest,
   sid: telemetry.sid,
   debug: DEBUG,
   onStart: start,

@@ -20,11 +20,11 @@
     </section>
 
     <section id="setup" class="setup">
-      <label>Brain
-        <select id="brain"></select>
+      <label>Ears (speech-to-text)
+        <select id="ears"></select>
       </label>
       <button id="start" class="primary">Start</button>
-      <p class="note">First visit downloads about 210 MB of models (cached afterwards). Works best in Chrome or Edge.</p>
+      <p class="note">First visit downloads about 260 MB of models (cached afterwards). Works best in Chrome or Edge.</p>
     </section>
 
     <section id="progress" class="progress" hidden>
@@ -66,6 +66,7 @@
       <summary>Diagnostics · session <span id="sid"></span></summary>
       <div class="diagbar">
         <button id="selftest" type="button" disabled>Run self-test</button>
+        <button id="earstest" type="button" disabled>Test ears on my voice</button>
         <button id="copyreport" type="button">Copy report</button>
       </div>
       <div id="diag" class="diag"></div>

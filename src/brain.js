@@ -3,8 +3,7 @@
 import { Wllama } from '@wllama/wllama';
 import { BRAIN, MODELS, RUNTIME, THREADS } from './config.js';
 
-// One loaded model: a wllama instance plus its metadata. Kept separate from the Brain so a
-// better model can be loaded in the background and swapped in between turns.
+// One loaded model: a wllama instance plus its metadata.
 async function loadEngine(model, onProgress) {
   const llm = new Wllama({ default: RUNTIME.wllamaWasm }, { suppressNativeLog: true, allowOffline: true });
   const t0 = performance.now();
@@ -27,12 +26,11 @@ export class Brain {
     this.history = [];
     this.model = null;
     this.lastStats = null;
-    this.upgrading = null;
   }
 
-  /** Load the first model, prime the persona, and measure decode speed (used to decide upgrades). */
-  async load(modelKey, onProgress) {
-    const model = MODELS.brains.find((m) => m.key === modelKey) || MODELS.brains[0];
+  /** Load the model, prime the persona, and measure decode speed on this device. */
+  async load(onProgress) {
+    const model = MODELS.brain;
     const e = await loadEngine(model, onProgress);
     this._use(e);
     const bench = await this._prime();
@@ -62,34 +60,6 @@ export class Brain {
       benchTokPerSec: timings?.predicted_per_second ?? null,
       benchPromptTokPerSec: timings?.prompt_per_second ?? null,
     };
-  }
-
-  /**
-   * Download and initialise another model in the background (the current one keeps serving),
-   * then swap it in. Call swapIfReady() between turns only.
-   */
-  prepareUpgrade(modelKey, onProgress) {
-    if (this.upgrading) return this.upgrading;
-    const model = MODELS.brains.find((m) => m.key === modelKey);
-    this.upgrading = loadEngine(model, onProgress).then((e) => { this.pending = e; return e; });
-    return this.upgrading;
-  }
-
-  /** Swap to the prepared model, if any. Returns info about the swap, or null. */
-  async swapIfReady() {
-    if (!this.pending) return null;
-    const old = this.llm;
-    const from = this.model.key;
-    this._use(this.pending);
-    this.pending = null;
-    const bench = await this._prime();
-    old.exit().catch(() => {});
-    return { from, to: this.model.key, label: this.model.label, threads: this.threads, ...bench };
-  }
-
-  /** Record a turn answered without the model (instant layer), so the context stays coherent. */
-  remember(userText, reply) {
-    this.history.push({ role: 'user', content: userText }, { role: 'assistant', content: reply });
   }
 
   lastReply() {
